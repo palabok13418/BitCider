@@ -1149,7 +1149,7 @@ function AccountManagementWindow() {
                 </label>
                 <label className={playbackSource === 'muzodata' ? 'is-selected' : ''}>
                   <input type="radio" name="party-audio-source" value="muzodata" checked={playbackSource === 'muzodata'} onChange={() => setPlaybackSource('muzodata')}/>
-                  <span><strong>Muzo Data</strong><small>YouTube Music catalogue with lossless FLAC streams, metadata, artwork, and synced-lyrics endpoints. Bring your own API key.</small></span>
+                  <span><strong>Muzo Data</strong><small>YouTube Music catalogue search with lossless FLAC streams, track metadata, and artwork. Bring your own API key.</small></span>
                 </label>
               </fieldset>
               {playbackSource === 'ccustom' && (
