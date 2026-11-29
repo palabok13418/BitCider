@@ -1602,7 +1602,7 @@ export function createBitConnectionRouter({
       return res.json({ ok: true, connected: true, connectedAt });
     } catch (error) {
       // Never log the submitted API key or encrypted credential payload.
-      console.error('[Muzo Data] Could not save a user's API key:', {
+      console.error("[Muzo Data] Could not save a user's API key:", {
         name: String(error?.name || 'Error'),
         code: String(error?.code || 'MUZO_DATA_CREDENTIAL_SAVE_FAILED'),
         message: String(error?.message || 'Unknown provider credential storage error').slice(0, 300)
