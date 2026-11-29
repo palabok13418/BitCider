@@ -473,6 +473,9 @@ test('Muzo Data stores each user API key encrypted and supports search plus byte
   });
   assert.equal(connected.status, 200);
   assert.equal((await connected.json()).connected, true);
+  const refreshedStatus = await client.request('/account/providers/muzo-data', { headers: csrf.headers });
+  assert.equal(refreshedStatus.status, 200);
+  assert.equal((await refreshedStatus.json()).connected, true);
 
   const persisted = JSON.parse(fs.readFileSync(client.dataFile, 'utf8'));
   const storedCredential = persisted.providerConnections['bitconnection:' + persisted.accounts[Object.keys(persisted.accounts)[0]].id]?.muzoData?.apiKeyEncrypted
@@ -487,6 +490,10 @@ test('Muzo Data stores each user API key encrypted and supports search plus byte
   });
   assert.equal(savedSource.status, 200);
   assert.equal((await savedSource.json()).playbackSettings.playbackSource, 'muzodata');
+  const readSource = await client.request('/account/playback-settings', { headers: csrf.headers });
+  const readSourcePayload = await readSource.json();
+  assert.equal(readSource.status, 200);
+  assert.equal(readSourcePayload.playbackSettings.playbackSource, 'muzodata');
 
   const search = await client.request('/account/providers/muzo-data/search?q=Self%20Aware', {
     headers: { Cookie: csrf.cookie }
