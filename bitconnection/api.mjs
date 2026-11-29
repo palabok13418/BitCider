@@ -1452,7 +1452,7 @@ export function createBitConnectionRouter({
     return typeof value === 'string'
       && value.length >= 8
       && value.length <= 512
-      && /^[\\x21-\\x7e]+$/.test(value);
+      && /^[\x21-\x7e]+$/.test(value);
   }
 
   function decryptMuzoDataApiKey(connection) {
