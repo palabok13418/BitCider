@@ -2,6 +2,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { createIceConfiguration } from './ice.mjs';
 import { createAutoMixService, buildAutoMixPlan } from './automix.mjs';
 import {
@@ -236,7 +237,7 @@ function cleanUsername(value) {
   return username;
 }
 
-const PARTY_PLAYBACK_SOURCES = new Set(['bitmono', 'ccustom', 'cider']);
+const PARTY_PLAYBACK_SOURCES = new Set(['bitmono', 'ccustom', 'cider', 'muzodata']);
 
 function cleanCustomSourceManifestUrl(value) {
   const raw = typeof value === 'string' ? value.trim() : '';
@@ -432,14 +433,14 @@ export function bitConnectionHealthPayload(maxPartySize = 30) {
       passkeyListing: 'enabled',
       recoveryCodes: 'enabled',
       realtimeRooms: 'polling-and-webrtc-signaling-enabled',
-      playbackSync: 'bitmono-ccustom-cider-source-audio-over-webrtc',
-      sharedQueue: 'bitmono-ccustom-and-cider-track-sources-synchronized-with-room-permissions',
+      playbackSync: 'bitmono-ccustom-cider-and-muzo-data-source-audio-over-webrtc',
+      sharedQueue: 'bitmono-ccustom-cider-and-muzo-data-track-sources-synchronized-with-room-permissions',
       queueLoopAndShuffle: 'enabled',
       partyChat: 'text-images-and-giphy-gifs-enabled',
       memberModeration: 'kick-ban-and-host-promotion-enabled',
       privateRoomVerification: 'proximity-or-host-one-time-code',
-      playbackSourceBridge: 'bitmono-ccustom-cider-in-page-audio-element-over-webrtc',
-      playbackSourceOptions: ['bitmono', 'ccustom', 'cider'],
+      playbackSourceBridge: 'bitmono-ccustom-cider-muzo-data-in-page-audio-element-over-webrtc',
+      playbackSourceOptions: ['bitmono', 'ccustom', 'cider', 'muzodata'],
       bitMonoPlayback: 'in-page-audio-element-published-over-webrtc',
       appleMusicRecommendations: 'automatic-web-player-bearer-plus-subscriber-token-private-endpoint-experimental',
       appleMusicTtmlLyrics: 'automatic-web-player-bearer-plus-subscriber-token-private-endpoint-experimental',
@@ -535,6 +536,8 @@ export function createBitConnectionRouter({
   const ratePublicDiscovery = createRateLimit(120, 60 * 1000);
   const rateGifSearch = createRateLimit(30, 60 * 1000);
   const rateAppleMusic = createRateLimit(12, 60 * 1000);
+  const rateMuzoData = createRateLimit(12, 60 * 1000);
+  const rateMuzoAudio = createRateLimit(180, 60 * 1000);
   const rateSignal = createRateLimit(180, 60 * 1000);
   const rateAutoMix = createRateLimit(12, 60 * 1000);
   const hostLocations = new Map();
@@ -572,7 +575,7 @@ export function createBitConnectionRouter({
   }
 
   function identityForRequest(req, res, linkedCiderSession = null) {
-    const identityMode = req.get('x-bitconnection-identity') || '';
+    const identityMode = req.get('x-bitconnection-identity') || (req.query?.identity === 'bitcider' ? 'bitcider' : '');
     if (identityMode === 'bitcider') {
       const cider = linkedCiderSession?.authenticated ? linkedCiderSession : getUserSession(req, res);
       if (!cider?.authenticated || !cider.accountId) return null;
@@ -802,6 +805,35 @@ export function createBitConnectionRouter({
     };
   }
 
+
+  function cleanMuzoDataTrack(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const id = String(value.videoId || value.trackId || value.id || '').trim();
+    const title = String(value.title || value.name || '').trim();
+    const artist = String(value.artist || value.artistName || '').trim();
+    const durationSeconds = Number(value.durationSeconds ?? value.duration);
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)
+      || !title || title.length > 180
+      || !artist || artist.length > 180
+      || !Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 24 * 60 * 60) return null;
+    const artworkCandidate = String(value.artworkURL || value.thumbnailUrl || value.artworkUrl || '').trim().slice(0, 2048);
+    let thumbnailUrl = '';
+    if (artworkCandidate) {
+      try {
+        const parsed = new URL(artworkCandidate);
+        if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) thumbnailUrl = parsed.toString();
+      } catch { /* Untrusted artwork is omitted. */ }
+    }
+    return {
+      source: 'muzodata',
+      trackId: id,
+      title,
+      artist,
+      durationSeconds,
+      ...(thumbnailUrl ? { thumbnailUrl } : {}),
+      audioQuality: 'Lossless'
+    };
+  }
 
   function cleanAppleMusicTrack(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -1411,6 +1443,325 @@ export function createBitConnectionRouter({
     if (!identity) return null;
     return identity;
   }
+
+  function storedMuzoDataConnection(data, identityId) {
+    return data.providerConnections?.[identityId]?.muzoData || null;
+  }
+
+  function validMuzoDataApiKey(value) {
+    return typeof value === 'string'
+      && value.length >= 8
+      && value.length <= 512
+      && /^[\\x21-\\x7e]+$/.test(value);
+  }
+
+  function decryptMuzoDataApiKey(connection) {
+    if (!connection?.apiKeyEncrypted || typeof decryptProviderCredential !== 'function') return '';
+    try {
+      const value = decryptProviderCredential(connection.apiKeyEncrypted);
+      return validMuzoDataApiKey(value) ? value : '';
+    } catch {
+      return '';
+    }
+  }
+
+  const muzoAudioLocations = new Map();
+  const muzoAudioCacheTtlMs = 15 * 60 * 1000;
+
+  function findMuzoRows(payload, depth = 0) {
+    if (depth > 5 || payload == null) return [];
+    if (Array.isArray(payload)) return payload;
+    if (typeof payload !== 'object') return [];
+    for (const key of ['tracks', 'results', 'items', 'songs', 'contents', 'data']) {
+      const candidate = payload[key];
+      if (Array.isArray(candidate)) return candidate;
+      if (candidate && typeof candidate === 'object') {
+        const nested = findMuzoRows(candidate, depth + 1);
+        if (nested.length) return nested;
+      }
+    }
+    return [];
+  }
+
+  function muzoText(value) {
+    if (typeof value === 'string') return value.trim();
+    if (Array.isArray(value)) return value.map(muzoText).filter(Boolean).join(', ');
+    if (value && typeof value === 'object') {
+      for (const key of ['name', 'title', 'text', 'string']) {
+        const candidate = muzoText(value[key]);
+        if (candidate) return candidate;
+      }
+    }
+    return '';
+  }
+
+  function muzoDurationSeconds(value, row = {}) {
+    for (const candidate of [row.durationSeconds, row.lengthSeconds, row.durationInSeconds]) {
+      const parsed = Number(candidate);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const milliseconds = Number(row.durationInMillis ?? row.durationMs);
+    if (Number.isFinite(milliseconds) && milliseconds > 0) return milliseconds / 1000;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return value > 24 * 60 * 60 ? value / 1000 : value;
+    }
+    const raw = String(value || '').trim();
+    if (/^\\d+(?::[0-5]?\\d){1,2}$/.test(raw)) {
+      const parts = raw.split(':').map(Number);
+      return parts.reduce((total, part) => total * 60 + part, 0);
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  function normalizeMuzoSearchRows(payload) {
+    return findMuzoRows(payload).slice(0, 30).map(row => {
+      const id = String(row?.videoId || row?.video_id || row?.trackId || row?.id || '').trim();
+      const title = muzoText(row?.title || row?.name || row?.trackName).slice(0, 180);
+      const artist = muzoText(row?.artist || row?.artistName || row?.artists || row?.author).slice(0, 180);
+      const album = muzoText(row?.album || row?.albumName).slice(0, 180);
+      const durationSeconds = muzoDurationSeconds(row?.duration ?? row?.length, row || {});
+      const thumbnails = row?.thumbnails || row?.thumbnail || row?.images || [];
+      const firstThumbnail = Array.isArray(thumbnails) ? thumbnails[thumbnails.length - 1] : thumbnails;
+      const artworkCandidate = String(
+        row?.thumbnailUrl || row?.artworkURL || row?.artworkUrl || firstThumbnail?.url || firstThumbnail?.src
+          || (typeof firstThumbnail === 'string' ? firstThumbnail : '')
+      ).trim();
+      let artworkURL = '';
+      try {
+        const parsed = new URL(artworkCandidate);
+        if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) artworkURL = parsed.toString();
+      } catch { /* Untrusted artwork is omitted. */ }
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id) || !title || !artist || !durationSeconds) return null;
+      return { id, videoId: id, title, artist, album, durationSeconds, artworkURL, thumbnailUrl: artworkURL, audioQuality: 'Lossless' };
+    }).filter(Boolean);
+  }
+
+  async function readMuzoApiResponse(response) {
+    const payload = await response.json().catch(() => ({}));
+    if (response.ok) return { ok: true, payload };
+    if (response.status === 401 || response.status === 403) {
+      return { ok: false, status: 401, error: 'MUZO_DATA_API_KEY_REJECTED', message: 'Muzo Data rejected the saved API key. Update it in BitAccount Center.' };
+    }
+    if (response.status === 429) {
+      return { ok: false, status: 429, error: 'MUZO_DATA_RATE_LIMITED', message: 'Muzo Data has reached the daily request limit for this API key.' };
+    }
+    return {
+      ok: false,
+      status: response.status === 404 ? 404 : 502,
+      error: response.status === 404 ? 'MUZO_DATA_ENDPOINT_NOT_FOUND' : 'MUZO_DATA_UPSTREAM_UNAVAILABLE',
+      message: response.status === 404 ? 'The Muzo Data endpoint was not found. Check the provider API version.' : 'Muzo Data could not complete that request. Try again shortly.'
+    };
+  }
+
+  router.get('/account/providers/muzo-data', (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center to manage Muzo Data.' });
+    const connection = storedMuzoDataConnection(store.read(), identity.identityId);
+    res.set('Cache-Control', 'private, no-store');
+    return res.json({
+      provider: 'Muzo Data',
+      connected: Boolean(connection?.apiKeyEncrypted),
+      connectedAt: connection?.connectedAt || null,
+      secureStorageConfigured: Boolean(providerCredentialEncryptionConfigured())
+    });
+  });
+
+  router.put('/account/providers/muzo-data', identityCsrf, rateMuzoData, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center before connecting Muzo Data.' });
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (!validMuzoDataApiKey(apiKey)) {
+      return res.status(400).json({ error: 'INVALID_MUZO_DATA_API_KEY', message: 'Enter the Muzo Data API key exactly as issued, without spaces or line breaks.' });
+    }
+    if (typeof encryptProviderCredential !== 'function'
+      || typeof decryptProviderCredential !== 'function'
+      || !providerCredentialEncryptionConfigured()) {
+      return res.status(503).json({ error: 'SECURE_PROVIDER_STORAGE_NOT_CONFIGURED', message: 'Secure provider storage is unavailable until the Deplexo encryption key is configured.' });
+    }
+    const encrypted = encryptProviderCredential(apiKey);
+    if (!encrypted || typeof encrypted !== 'object' || typeof encrypted.value !== 'string') {
+      return res.status(503).json({ error: 'PROVIDER_CREDENTIAL_ENCRYPTION_FAILED', message: 'The Muzo Data API key could not be secured. No connection was saved.' });
+    }
+    await store.update(data => {
+      data.providerConnections ||= {};
+      const record = data.providerConnections[identity.identityId] || {};
+      record.muzoData = { apiKeyEncrypted: encrypted, connectedAt: new Date().toISOString() };
+      data.providerConnections[identity.identityId] = record;
+      return { ok: true };
+    });
+    res.set('Cache-Control', 'private, no-store');
+    return res.json({ ok: true, connected: true, connectedAt: new Date().toISOString() });
+  });
+
+  router.delete('/account/providers/muzo-data', identityCsrf, rateMuzoData, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center before disconnecting Muzo Data.' });
+    await store.update(data => {
+      const record = data.providerConnections?.[identity.identityId];
+      if (record) {
+        delete record.muzoData;
+        if (!Object.keys(record).length) delete data.providerConnections[identity.identityId];
+      }
+      return { ok: true };
+    });
+    for (const key of muzoAudioLocations.keys()) {
+      if (key.startsWith(identity.identityId + ':')) muzoAudioLocations.delete(key);
+    }
+    res.set('Cache-Control', 'private, no-store');
+    return res.json({ ok: true, connected: false });
+  });
+
+  router.get('/account/providers/muzo-data/search', rateMuzoData, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to search with Muzo Data.' });
+    const query = String(req.query.q || '').trim().slice(0, 160);
+    if (!query) return res.status(400).json({ error: 'MUZO_DATA_SEARCH_QUERY_REQUIRED', message: 'Enter a song, artist, or album to search Muzo Data.' });
+    const apiKey = decryptMuzoDataApiKey(storedMuzoDataConnection(store.read(), identity.identityId));
+    if (!apiKey) return res.status(409).json({ error: 'MUZO_DATA_NOT_CONNECTED', message: 'Connect your Muzo Data API key in BitAccount Center first.' });
+    if (typeof fetchImpl !== 'function') return res.status(503).json({ error: 'MUZO_DATA_SEARCH_UNAVAILABLE', message: 'Muzo Data search is unavailable on this backend.' });
+    const queryParams = new URLSearchParams({ q: query, limit: '30' });
+    const urls = [
+      'https://data.kouzu.in/ytm/search?' + queryParams.toString(),
+      'https://data.kouzu.in/api/v1/ytm/search?' + queryParams.toString()
+    ];
+    try {
+      let result = null;
+      for (let index = 0; index < urls.length; index += 1) {
+        const response = await fetchImpl(urls[index], {
+          method: 'GET',
+          headers: { Accept: 'application/json', 'X-API-Key': apiKey },
+          cache: 'no-store',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10000)
+        });
+        result = await readMuzoApiResponse(response);
+        if (result.ok || result.status !== 404 || index === urls.length - 1) break;
+      }
+      if (!result?.ok) return res.status(result?.status || 502).json({ error: result?.error || 'MUZO_DATA_SEARCH_FAILED', message: result?.message || 'Muzo Data search failed.' });
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({ provider: 'Muzo Data', tracks: normalizeMuzoSearchRows(result.payload) });
+    } catch {
+      return res.status(502).json({ error: 'MUZO_DATA_SEARCH_UNAVAILABLE', message: 'Could not reach Muzo Data. Try again shortly.' });
+    }
+  });
+
+  router.get('/account/providers/muzo-data/stream', rateMuzoData, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to prepare Muzo Data audio.' });
+    const videoId = String(req.query.id || req.query.videoId || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).json({ error: 'INVALID_MUZO_DATA_TRACK_ID', message: 'A valid Muzo Data video ID is required.' });
+    const connection = storedMuzoDataConnection(store.read(), identity.identityId);
+    const apiKey = decryptMuzoDataApiKey(connection);
+    if (!apiKey) return res.status(409).json({ error: 'MUZO_DATA_NOT_CONNECTED', message: 'Connect your Muzo Data API key in BitAccount Center first.' });
+    if (typeof fetchImpl !== 'function') return res.status(503).json({ error: 'MUZO_DATA_STREAM_UNAVAILABLE', message: 'Muzo Data streaming is unavailable on this backend.' });
+    const cacheKey = identity.identityId + ':' + videoId;
+    try {
+      const response = await fetchImpl('https://data.kouzu.in/api/v1/stream/lossless?' + new URLSearchParams({ id: videoId }).toString(), {
+        method: 'GET',
+        headers: { Accept: 'application/json', 'X-API-Key': apiKey },
+        cache: 'no-store',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12000)
+      });
+      const result = await readMuzoApiResponse(response);
+      if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+      const streamPayload = result.payload?.data || result.payload;
+      const rawUrl = String(streamPayload?.url || streamPayload?.streamUrl || '').trim();
+      if (!rawUrl) return res.status(502).json({ error: 'MUZO_DATA_STREAM_URL_MISSING', message: 'Muzo Data did not return a lossless stream URL for this track.' });
+      let streamUrl;
+      try { streamUrl = new URL(rawUrl, 'https://data.kouzu.in/'); } catch { streamUrl = null; }
+      if (!streamUrl || streamUrl.protocol !== 'https:' || streamUrl.username || streamUrl.password) {
+        return res.status(502).json({ error: 'MUZO_DATA_STREAM_URL_INVALID', message: 'Muzo Data returned an invalid stream URL.' });
+      }
+      const returnedUrls = Array.isArray(streamPayload?.urls) ? streamPayload.urls : [];
+      const allowedOrigins = new Set([streamUrl.origin]);
+      for (const item of returnedUrls) {
+        try {
+          const parsed = new URL(typeof item === 'string' ? item : item?.url, 'https://data.kouzu.in/');
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) allowedOrigins.add(parsed.origin);
+        } catch { /* Ignore invalid CDN alternatives. */ }
+      }
+      muzoAudioLocations.set(cacheKey, {
+        url: streamUrl.toString(),
+        allowedOrigins: [...allowedOrigins],
+        expiresAt: Date.now() + muzoAudioCacheTtlMs
+      });
+      while (muzoAudioLocations.size > 1000) muzoAudioLocations.delete(muzoAudioLocations.keys().next().value);
+      const identityQuery = identity.type === 'bitcider' ? '?identity=bitcider' : '';
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        provider: 'Muzo Data',
+        url: '/api/bitconnection/account/providers/muzo-data/audio/' + encodeURIComponent(videoId) + identityQuery,
+        format: 'flac',
+        mimeType: 'audio/flac',
+        contentType: 'audio/flac',
+        audioQuality: 'Lossless',
+        quality: 'Lossless'
+      });
+    } catch {
+      return res.status(502).json({ error: 'MUZO_DATA_STREAM_UNAVAILABLE', message: 'Could not prepare the Muzo Data lossless stream. Try again shortly.' });
+    }
+  });
+
+  router.get('/account/providers/muzo-data/audio/:id', rateMuzoAudio, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in again to play this Muzo Data stream.' });
+    const videoId = String(req.params.id || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).json({ error: 'INVALID_MUZO_DATA_TRACK_ID' });
+    const apiKey = decryptMuzoDataApiKey(storedMuzoDataConnection(store.read(), identity.identityId));
+    if (!apiKey) return res.status(409).json({ error: 'MUZO_DATA_NOT_CONNECTED', message: 'Reconnect Muzo Data in BitAccount Center.' });
+    const cacheKey = identity.identityId + ':' + videoId;
+    let cached = muzoAudioLocations.get(cacheKey);
+    if (!cached || cached.expiresAt <= Date.now()) {
+      return res.status(409).json({ error: 'MUZO_DATA_STREAM_EXPIRED', message: 'Prepare this Muzo Data track again before playing it.' });
+    }
+    if (typeof fetchImpl !== 'function') return res.status(503).json({ error: 'MUZO_DATA_STREAM_UNAVAILABLE' });
+    try {
+      const headers = { Accept: 'audio/flac, application/octet-stream;q=0.9, */*;q=0.5' };
+      const range = String(req.get('range') || '').trim();
+      if (/^bytes=\\d*-\\d*(?:,bytes=\\d*-\\d*)*$/.test(range)) headers.Range = range;
+      headers.Authorization = 'Bearer ' + apiKey;
+      let upstream = await fetchImpl(cached.url, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30000)
+      });
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        const location = upstream.headers.get('location') || '';
+        const redirectedUrl = new URL(location, cached.url);
+        if (redirectedUrl.protocol !== 'https:' || !cached.allowedOrigins.includes(redirectedUrl.origin)) {
+          return res.status(502).json({ error: 'MUZO_DATA_CDN_REDIRECT_REJECTED', message: 'Muzo Data returned an untrusted CDN redirect.' });
+        }
+        upstream = await fetchImpl(redirectedUrl.toString(), {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30000)
+        });
+      }
+      if (![200, 206, 416].includes(upstream.status)) {
+        const result = await readMuzoApiResponse(upstream);
+        return res.status(result.status || 502).json({ error: result.error || 'MUZO_DATA_AUDIO_UNAVAILABLE', message: result.message || 'Muzo Data could not stream this track.' });
+      }
+      res.status(upstream.status);
+      for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+        const value = upstream.headers.get(name);
+        if (value) res.set(name, value);
+      }
+      res.set('Cache-Control', 'private, no-store');
+      res.set('X-Content-Type-Options', 'nosniff');
+      if (upstream.status === 416) return res.end();
+      if (!upstream.body) return res.end();
+      Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
+    } catch {
+      if (!res.headersSent) return res.status(502).json({ error: 'MUZO_DATA_AUDIO_UNAVAILABLE', message: 'Muzo Data audio could not be reached.' });
+      res.destroy();
+    }
+  });
 
   function storedAppleMusicConnection(data, identityId) {
     return data.providerConnections?.[identityId]?.appleMusic || null;
@@ -2631,6 +2982,9 @@ export function createBitConnectionRouter({
     if (playbackSource === 'ccustom' && !customSourceManifestUrl) {
       return res.status(400).json({ error: 'CUSTOM_SOURCE_URL_REQUIRED', message: 'Enter your CCustom add-on manifest URL.' });
     }
+    if (playbackSource === 'muzodata' && !storedMuzoDataConnection(store.read(), identity.identityId)?.apiKeyEncrypted) {
+      return res.status(409).json({ error: 'MUZO_DATA_API_KEY_REQUIRED', message: 'Connect your own Muzo Data API key before selecting Muzo Data as the party source.' });
+    }
     const saved = await store.update(data => {
       const profile = profileFor(data, identity.identityId);
       if (!profile?.username) return { status: 409, error: 'BITCONNECTION_PROFILE_REQUIRED', message: 'Finish your profile before saving party audio settings.' };
@@ -3137,8 +3491,10 @@ export function createBitConnectionRouter({
           ? cleanBitMonoTrack(suppliedTrack)
           : ['ccustom', 'cider'].includes(queueSource)
             ? cleanPartyAddonTrack(suppliedTrack, queueSource)
-            : cleanYouTubeTrack(suppliedTrack);
-        if (!track) return { status: 400, error: queueSource === 'bitmono' ? 'INVALID_BITMONO_TRACK' : ['ccustom', 'cider'].includes(queueSource) ? 'INVALID_PARTY_ADDON_TRACK' : 'INVALID_YOUTUBE_TRACK' };
+            : queueSource === 'muzodata'
+              ? cleanMuzoDataTrack(suppliedTrack)
+              : cleanYouTubeTrack(suppliedTrack);
+        if (!track) return { status: 400, error: queueSource === 'bitmono' ? 'INVALID_BITMONO_TRACK' : ['ccustom', 'cider'].includes(queueSource) ? 'INVALID_PARTY_ADDON_TRACK' : queueSource === 'muzodata' ? 'INVALID_MUZO_DATA_TRACK' : 'INVALID_YOUTUBE_TRACK' };
         const item = {
           queueItemId: crypto.randomBytes(12).toString('hex'),
           ...track,
@@ -3288,7 +3644,7 @@ export function createBitConnectionRouter({
       const body = req.body || {};
       const next = { ...(room.playbackState || {}) };
       const nextSource = body.source === undefined ? (next.source || 'youtube-music') : String(body.source);
-      if (!['youtube-music', 'bitmono', 'ccustom', 'cider', 'apple-music'].includes(nextSource)) {
+      if (!['youtube-music', 'bitmono', 'ccustom', 'cider', 'muzodata', 'apple-music'].includes(nextSource)) {
         return { status: 400, error: 'UNSUPPORTED_MUSIC_SOURCE', message: 'Choose BitMono, CCustom, or Cider for party audio.' };
       }
       if (body.track !== undefined) {
@@ -3298,17 +3654,19 @@ export function createBitConnectionRouter({
             ? cleanBitMonoTrack(body.track)
             : ['ccustom', 'cider'].includes(nextSource)
               ? cleanPartyAddonTrack(body.track, nextSource)
-              : nextSource === 'apple-music'
-                ? cleanAppleMusicTrack(body.track)
-                : cleanYouTubeTrack(body.track);
-          if (!track) return { status: 400, error: ['ccustom', 'cider'].includes(nextSource) ? 'INVALID_PARTY_ADDON_TRACK' : nextSource === 'bitmono' ? 'INVALID_BITMONO_TRACK' : nextSource === 'apple-music' ? 'INVALID_APPLE_MUSIC_TRACK' : 'INVALID_YOUTUBE_TRACK' };
+              : nextSource === 'muzodata'
+                ? cleanMuzoDataTrack(body.track)
+                : nextSource === 'apple-music'
+                  ? cleanAppleMusicTrack(body.track)
+                  : cleanYouTubeTrack(body.track);
+          if (!track) return { status: 400, error: ['ccustom', 'cider'].includes(nextSource) ? 'INVALID_PARTY_ADDON_TRACK' : nextSource === 'bitmono' ? 'INVALID_BITMONO_TRACK' : nextSource === 'muzodata' ? 'INVALID_MUZO_DATA_TRACK' : nextSource === 'apple-music' ? 'INVALID_APPLE_MUSIC_TRACK' : 'INVALID_YOUTUBE_TRACK' };
           next.track = track;
         }
       } else if (body.source !== undefined && nextSource !== (next.source || 'youtube-music')) {
         return { status: 400, error: 'TRACK_REQUIRED_FOR_SOURCE_CHANGE', message: 'Choose a valid track when changing the playback source.' };
       } else if (next.track && nextSource !== 'youtube-music' && next.track.source !== nextSource) {
         return { status: 400, error: 'TRACK_REQUIRED_FOR_SOURCE_CHANGE', message: 'Choose a valid track before changing the party source.' };
-      } else if (nextSource === 'youtube-music' && next.track && ['bitmono', 'ccustom', 'cider', 'apple-music'].includes(next.track.source)) {
+      } else if (nextSource === 'youtube-music' && next.track && ['bitmono', 'ccustom', 'cider', 'muzodata', 'apple-music'].includes(next.track.source)) {
         return { status: 400, error: 'YOUTUBE_TRACK_REQUIRED' };
       }
       if (body.isPlaying !== undefined) {
