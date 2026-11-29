@@ -8,6 +8,7 @@ import path from 'node:path';
 import {
   createBitConnectionRouter,
   bitConnectionHealthPayload,
+  buildBitConnectionPartyServiceDescriptor,
   BITCONNECTION_API_VERSION
 } from './api.mjs';
 
@@ -80,6 +81,28 @@ test('health identifies Deplexo and independent BitConnection auth without Cider
   assert.equal(payload.capabilities.serverSideAutoMix, 'onnx-analysis-and-dj-planning-ready-player-bridge-required');
   assert.equal(payload.capabilities.serverSideAudioAnalysis, 'host-uploaded-to-deplexo-not-relayed');
   assert.equal(payload.limits.maxPartySize, 30);
+});
+
+
+test('party discovery descriptor advertises HTTPS behind an HTTP-terminating proxy', () => {
+  const previousPublicUrl = process.env.BITCIDER_PUBLIC_URL;
+  process.env.BITCIDER_PUBLIC_URL = '';
+  try {
+    const headers = {
+      'x-forwarded-proto': 'http',
+      'x-forwarded-host': 'bitcider.de.deplexo.com',
+      host: 'bitcider.internal:3000'
+    };
+    const descriptor = buildBitConnectionPartyServiceDescriptor({
+      get: name => headers[String(name).toLowerCase()] || '',
+      protocol: 'http'
+    }, 30);
+    assert.equal(descriptor.serviceUrl, 'https://bitcider.de.deplexo.com/party');
+    assert.equal(descriptor.apiBase, 'https://bitcider.de.deplexo.com/api/bitconnection');
+  } finally {
+    if (previousPublicUrl === undefined) delete process.env.BITCIDER_PUBLIC_URL;
+    else process.env.BITCIDER_PUBLIC_URL = previousPublicUrl;
+  }
 });
 
 test('Apple Music song search works without a MusicKit developer token', async t => {
