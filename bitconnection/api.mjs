@@ -1725,7 +1725,7 @@ export function createBitConnectionRouter({
     try {
       const headers = { Accept: 'audio/flac, application/octet-stream;q=0.9, */*;q=0.5' };
       const range = String(req.get('range') || '').trim();
-      if (/^bytes=\d*-\d*(?:,bytes=\d*-\d*)*$/.test(range)) headers.Range = range;
+      if (/^bytes=\d*-\d*(?:,\d*-\d*)*$/.test(range)) headers.Range = range;
       headers.Authorization = 'Bearer ' + apiKey;
       let upstream = await fetchImpl(cached.url, {
         method: 'GET',
