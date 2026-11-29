@@ -1603,6 +1603,11 @@ export function createBitConnectionRouter({
         delete record.muzoData;
         if (!Object.keys(record).length) delete data.providerConnections[identity.identityId];
       }
+      const profile = data.profiles?.[identity.identityId];
+      if (profile?.playbackSource === 'muzodata') {
+        profile.playbackSource = 'bitmono';
+        profile.updatedAt = new Date().toISOString();
+      }
       return { ok: true };
     });
     for (const key of muzoAudioLocations.keys()) {
