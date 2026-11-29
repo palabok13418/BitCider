@@ -656,6 +656,9 @@ function AccountManagementWindow() {
   const [appleMusicStatus, setAppleMusicStatus] = useState(null);
   const [appleMusicUserToken, setAppleMusicUserToken] = useState('');
   const [appleMusicBusy, setAppleMusicBusy] = useState(false);
+  const [muzoDataStatus, setMuzoDataStatus] = useState(null);
+  const [muzoDataApiKey, setMuzoDataApiKey] = useState('');
+  const [muzoDataBusy, setMuzoDataBusy] = useState(false);
   const [playbackSource, setPlaybackSource] = useState('bitmono');
   const [customSourceManifestUrl, setCustomSourceManifestUrl] = useState('');
   const [playbackSettingsBusy, setPlaybackSettingsBusy] = useState(false);
@@ -672,7 +675,7 @@ function AccountManagementWindow() {
     setAccount(payload);
     setIdentityMode(selectedMode);
     setProfile(payload.profile || null);
-    setPlaybackSource(['bitmono', 'ccustom', 'cider'].includes(payload.profile?.playbackSource) ? payload.profile.playbackSource : 'bitmono');
+    setPlaybackSource(['bitmono', 'ccustom', 'cider', 'muzodata'].includes(payload.profile?.playbackSource) ? payload.profile.playbackSource : 'bitmono');
     setCustomSourceManifestUrl(payload.profile?.customSourceManifestUrl || '');
     if (payload.authenticated) {
       const providerHeaders = selectedMode === 'bitcider' ? { 'X-BitConnection-Identity': 'bitcider' } : {};
@@ -681,8 +684,14 @@ function AccountManagementWindow() {
       });
       const providerPayload = providerResponse.ok ? await providerResponse.json().catch(() => null) : null;
       setAppleMusicStatus(providerPayload);
+      const muzoResponse = await fetch('/api/bitconnection/account/providers/muzo-data', {
+        headers: providerHeaders, cache: 'no-store', credentials: 'same-origin'
+      });
+      const muzoPayload = muzoResponse.ok ? await muzoResponse.json().catch(() => null) : null;
+      setMuzoDataStatus(muzoPayload);
     } else {
       setAppleMusicStatus(null);
+      setMuzoDataStatus(null);
     }
     if (payload.authenticated && selectedMode === 'bitconnection') {
       const passkeyResponse = await fetch('/api/bitconnection/passkeys', {
@@ -744,6 +753,62 @@ function AccountManagementWindow() {
       setError(saveError.message || 'Could not save your party audio source.');
     } finally {
       setPlaybackSettingsBusy(false);
+    }
+  }
+
+  async function saveMuzoDataApiKey(event) {
+    event.preventDefault();
+    setMuzoDataBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const response = await fetch('/api/bitconnection/account/providers/muzo-data', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...identityHeaders(identityMode, account)
+        },
+        body: JSON.stringify({ apiKey: muzoDataApiKey })
+      });
+      await readResponse(response, 'Could not save your Muzo Data API key.');
+      const providerResponse = await fetch('/api/bitconnection/account/providers/muzo-data', {
+        headers: identityHeaders(identityMode, account), cache: 'no-store', credentials: 'same-origin'
+      });
+      const providerPayload = await readResponse(providerResponse, 'Could not verify your Muzo Data connection.');
+      setMuzoDataStatus(providerPayload);
+      setMuzoDataApiKey('');
+      setNotice('Your Muzo Data API key is encrypted and saved to your BitAccount identity.');
+    } catch (saveError) {
+      setError(saveError.message || 'Could not save your Muzo Data API key.');
+    } finally {
+      setMuzoDataBusy(false);
+    }
+  }
+
+  async function disconnectMuzoData() {
+    setMuzoDataBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const response = await fetch('/api/bitconnection/account/providers/muzo-data', {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: identityHeaders(identityMode, account)
+      });
+      await readResponse(response, 'Could not disconnect Muzo Data.');
+      const providerResponse = await fetch('/api/bitconnection/account/providers/muzo-data', {
+        headers: identityHeaders(identityMode, account), cache: 'no-store', credentials: 'same-origin'
+      });
+      const providerPayload = await readResponse(providerResponse, 'Could not refresh Muzo Data status.');
+      setMuzoDataStatus(providerPayload);
+      setPlaybackSource('bitmono');
+      setProfile(current => current ? { ...current, playbackSource: 'bitmono' } : current);
+      setNotice('Muzo Data has been disconnected. BitMono is now selected as your party source.');
+    } catch (disconnectError) {
+      setError(disconnectError.message || 'Could not disconnect Muzo Data.');
+    } finally {
+      setMuzoDataBusy(false);
     }
   }
 
@@ -1082,6 +1147,10 @@ function AccountManagementWindow() {
                   <input type="radio" name="party-audio-source" value="cider" checked={playbackSource === 'cider'} onChange={() => setPlaybackSource('cider')}/>
                   <span><strong>Cider</strong><small>Use your linked Cider app and personal BitCider connection.</small></span>
                 </label>
+                <label className={playbackSource === 'muzodata' ? 'is-selected' : ''}>
+                  <input type="radio" name="party-audio-source" value="muzodata" checked={playbackSource === 'muzodata'} onChange={() => setPlaybackSource('muzodata')}/>
+                  <span><strong>Muzo Data</strong><small>YouTube Music catalogue with lossless FLAC streams, metadata, artwork, and synced-lyrics endpoints. Bring your own API key.</small></span>
+                </label>
               </fieldset>
               {playbackSource === 'ccustom' && (
                 <label className="bc-party-custom-source-field">
@@ -1104,7 +1173,41 @@ function AccountManagementWindow() {
                   <p>Link Cider in BitCider on this device and keep the BitCider browser relay available. Cider playback will use that personal connection, not screen sharing.</p>
                 </div>
               )}
-              <button className="bc-primary-button" type="submit" disabled={playbackSettingsBusy || (playbackSource === 'ccustom' && !customSourceManifestUrl.trim())}>
+              {playbackSource === 'muzodata' && (
+                <div className="bc-account-unavailable bc-muzo-data-connection">
+                  <strong>{muzoDataStatus?.connected ? 'Muzo Data API key connected' : 'Connect your Muzo Data API key'}</strong>
+                  <p>Get your own key from <a href="https://data.kouzu.in/docs" target="_blank" rel="noreferrer">Muzo Data documentation</a>. The key is encrypted on Deplexo, never returned to the browser after saving, and used only for your account’s catalogue and FLAC requests. Muzo Data charges credits for data lookups; audio streaming itself is unlimited.</p>
+                  {!muzoDataStatus?.secureStorageConfigured && (
+                    <p>Encrypted provider storage is unavailable. Configure the dedicated Deplexo BITCIDER_ENCRYPTION_KEY before saving this key.</p>
+                  )}
+                  {muzoDataStatus?.connected && (
+                    <div className="bc-account-provider-connected">
+                      <span className="bc-account-provider-check" aria-hidden="true">✓</span>
+                      <div><strong>Personal Muzo Data connection</strong><small>{muzoDataStatus.connectedAt ? 'Connected ' + new Date(muzoDataStatus.connectedAt).toLocaleDateString() : 'API key stored securely'} · Key hidden</small></div>
+                      <button className="bc-account-remove" type="button" onClick={disconnectMuzoData} disabled={muzoDataBusy}>Disconnect</button>
+                    </div>
+                  )}
+                  <form className="bc-account-provider-form" onSubmit={saveMuzoDataApiKey}>
+                    <label>
+                      <span>{muzoDataStatus?.connected ? 'REPLACE MUZO DATA API KEY' : 'MUZO DATA API KEY'}</span>
+                      <input
+                        type="password"
+                        value={muzoDataApiKey}
+                        onChange={event => setMuzoDataApiKey(event.target.value)}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder="Paste your own Muzo Data API key"
+                        aria-label="Muzo Data API key"
+                        disabled={!muzoDataStatus?.secureStorageConfigured || muzoDataBusy}
+                      />
+                    </label>
+                    <button className="bc-primary-button" type="submit" disabled={!muzoDataApiKey.trim() || !muzoDataStatus?.secureStorageConfigured || muzoDataBusy}>
+                      {muzoDataBusy ? 'Saving…' : muzoDataStatus?.connected ? 'Update API key' : 'Connect Muzo Data'}
+                    </button>
+                  </form>
+                </div>
+              )}
+              <button className="bc-primary-button" type="submit" disabled={playbackSettingsBusy || (playbackSource === 'ccustom' && !customSourceManifestUrl.trim()) || (playbackSource === 'muzodata' && !muzoDataStatus?.connected)}>
                 {playbackSettingsBusy ? 'Saving…' : 'Save party audio source'}
               </button>
             </form>
@@ -1629,7 +1732,7 @@ function CreateRoomWindow() {
 
   async function playPartySourceTrack(track, streamUrl, mimeType = '', source = profile?.playbackSource || 'bitmono') {
     if (!hostSession || hostSession.role !== 'host') throw new Error('Only the host can start a party source stream.');
-    if (!['bitmono', 'ccustom', 'cider'].includes(source)) throw new Error('Choose BitMono, CCustom, or Cider in BitAccount Center.');
+    if (!['bitmono', 'ccustom', 'cider', 'muzodata'].includes(source)) throw new Error('Choose BitMono, CCustom, Cider, or Muzo Data in BitAccount Center.');
     if (!track?.trackId || !streamUrl) throw new Error('The selected audio source did not return a playable stream.');
     const streamLocation = new URL(String(streamUrl), window.location.href);
     if (streamLocation.protocol !== 'https:' && streamLocation.origin !== window.location.origin) {
@@ -1716,7 +1819,7 @@ function CreateRoomWindow() {
 
   async function controlPartySourcePlayback(action) {
     const player = hostPlayerRef.current;
-    if (!player || !['bitmono', 'ccustom', 'cider'].includes(hostAudioModeRef.current)) return;
+    if (!player || !['bitmono', 'ccustom', 'cider', 'muzodata'].includes(hostAudioModeRef.current)) return;
     if (action === 'toggle') {
       if (player.paused) await Reflect.apply(player.play, player, []);
       else Reflect.apply(player.pause, player, []);
@@ -1733,7 +1836,7 @@ function CreateRoomWindow() {
 
   async function seekPartySourcePlayback(positionSeconds) {
     const player = hostPlayerRef.current;
-    if (!player || !['bitmono', 'ccustom', 'cider'].includes(hostAudioModeRef.current)) return;
+    if (!player || !['bitmono', 'ccustom', 'cider', 'muzodata'].includes(hostAudioModeRef.current)) return;
     const next = Math.max(0, Math.min(Number(player.duration || 86400), Number(positionSeconds) || 0));
     player.currentTime = next;
     await hostSession?.updatePlayback?.({ positionSeconds: next, isPlaying: !player.paused });
@@ -1843,7 +1946,7 @@ function CreateRoomWindow() {
           <div className="bc-window-kicker">HOST A LISTENING PARTY</div>
           <h1>Set the room.</h1>
           <p className="bc-window-copy">
-            Signed in as <strong>{profile.username}</strong>. Your party audio source is <strong>{({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider' }[profile.playbackSource] || 'BitMono')}</strong>, saved in BitAccount Center. Audio is streamed from the selected in-page player to guests over WebRTC; screen sharing is not used.
+            Signed in as <strong>{profile.username}</strong>. Your party audio source is <strong>{({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider', muzodata: 'Muzo Data' }[profile.playbackSource] || 'BitMono')}</strong>, saved in BitAccount Center. Audio is streamed from the selected in-page player to guests over WebRTC; screen sharing is not used.
             {profile.playbackSource === 'cider' ? ' Cider must be linked in BitCider on this device.' : ''}
             {profile.playbackSource === 'ccustom' ? ' Your CCustom add-on must be reachable over HTTPS and allow browser CORS requests.' : ''}
           </p>
