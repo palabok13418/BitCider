@@ -82,12 +82,30 @@ export function bitConnectionCorsMiddleware(req, res, next) {
   return next();
 }
 
+function normalizePublicHttpsOrigin(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : 'https://' + raw);
+    if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) return '';
+    parsed.protocol = 'https:';
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
 export function buildBitConnectionPartyServiceDescriptor(req, maximum = 30) {
-  const forwardedProtocol = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
-  const forwardedHost = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-  const origin = forwardedHost && /^(?:https?|wss?):\/\//i.test(forwardedHost)
-    ? forwardedHost.replace(/\/$/, '')
-    : forwardedHost ? forwardedProtocol + '://' + forwardedHost : '';
+  const getHeader = name => String(req.get(name) || '').split(',')[0].trim();
+  // Deplexo terminates TLS before forwarding to Node, so req.protocol and
+  // x-forwarded-proto can describe the internal HTTP hop instead of the
+  // browser-facing origin. Prefer an explicitly configured public URL, then
+  // use the trusted reverse-proxy host and always advertise HTTPS.
+  const configuredOrigin = normalizePublicHttpsOrigin(process.env.BITCIDER_PUBLIC_URL);
+  const publicHost = getHeader('x-forwarded-host') || getHeader('host') || req.hostname || '';
+  const origin = configuredOrigin || normalizePublicHttpsOrigin(publicHost);
   const apiBase = '/api/bitconnection';
   return {
     service: 'BitConnection Listening Party',
