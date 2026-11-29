@@ -1568,30 +1568,51 @@ export function createBitConnectionRouter({
   });
 
   router.put('/account/providers/muzo-data', identityCsrf, rateMuzoData, async (req, res) => {
-    const identity = identityForRequest(req, res);
-    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center before connecting Muzo Data.' });
-    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-    if (!validMuzoDataApiKey(apiKey)) {
-      return res.status(400).json({ error: 'INVALID_MUZO_DATA_API_KEY', message: 'Enter the Muzo Data API key exactly as issued, without spaces or line breaks.' });
+    try {
+      const identity = identityForRequest(req, res);
+      if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center before connecting Muzo Data.' });
+      const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+      if (!validMuzoDataApiKey(apiKey)) {
+        return res.status(400).json({ error: 'INVALID_MUZO_DATA_API_KEY', message: 'Enter the Muzo Data API key exactly as issued, without spaces or line breaks.' });
+      }
+      if (typeof encryptProviderCredential !== 'function'
+        || typeof decryptProviderCredential !== 'function'
+        || !providerCredentialEncryptionConfigured()) {
+        return res.status(503).json({ error: 'SECURE_PROVIDER_STORAGE_NOT_CONFIGURED', message: 'Secure provider storage is unavailable until the Deplexo encryption key is configured.' });
+      }
+      const encrypted = encryptProviderCredential(apiKey);
+      if (!encrypted || typeof encrypted !== 'object' || typeof encrypted.value !== 'string'
+        || !encrypted.iv || !encrypted.tag) {
+        return res.status(503).json({ error: 'PROVIDER_CREDENTIAL_ENCRYPTION_FAILED', message: 'The Muzo Data API key could not be secured. No connection was saved.' });
+      }
+      const connectedAt = new Date().toISOString();
+      await store.update(data => {
+        data.providerConnections ||= {};
+        const record = data.providerConnections[identity.identityId] || {};
+        if (!record || typeof record !== 'object' || Array.isArray(record)) {
+          return { status: 500, error: 'PROVIDER_STORAGE_RECORD_INVALID', write: false };
+        }
+        record.muzoData = { apiKeyEncrypted: encrypted, connectedAt };
+        data.providerConnections[identity.identityId] = record;
+        return { ok: true };
+      }).then(result => {
+        if (result?.status) throw Object.assign(new Error(result.error), { code: result.error });
+      });
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({ ok: true, connected: true, connectedAt });
+    } catch (error) {
+      // Never log the submitted API key or encrypted credential payload.
+      console.error('[Muzo Data] Could not save a user's API key:', {
+        name: String(error?.name || 'Error'),
+        code: String(error?.code || 'MUZO_DATA_CREDENTIAL_SAVE_FAILED'),
+        message: String(error?.message || 'Unknown provider credential storage error').slice(0, 300)
+      });
+      if (res.headersSent) return res.end();
+      return res.status(500).json({
+        error: 'MUZO_DATA_CREDENTIAL_SAVE_FAILED',
+        message: 'Deplexo could not save your Muzo Data key. The server recorded a credential-storage diagnostic; retry once, then check the BitCider service logs if it persists.'
+      });
     }
-    if (typeof encryptProviderCredential !== 'function'
-      || typeof decryptProviderCredential !== 'function'
-      || !providerCredentialEncryptionConfigured()) {
-      return res.status(503).json({ error: 'SECURE_PROVIDER_STORAGE_NOT_CONFIGURED', message: 'Secure provider storage is unavailable until the Deplexo encryption key is configured.' });
-    }
-    const encrypted = encryptProviderCredential(apiKey);
-    if (!encrypted || typeof encrypted !== 'object' || typeof encrypted.value !== 'string') {
-      return res.status(503).json({ error: 'PROVIDER_CREDENTIAL_ENCRYPTION_FAILED', message: 'The Muzo Data API key could not be secured. No connection was saved.' });
-    }
-    await store.update(data => {
-      data.providerConnections ||= {};
-      const record = data.providerConnections[identity.identityId] || {};
-      record.muzoData = { apiKeyEncrypted: encrypted, connectedAt: new Date().toISOString() };
-      data.providerConnections[identity.identityId] = record;
-      return { ok: true };
-    });
-    res.set('Cache-Control', 'private, no-store');
-    return res.json({ ok: true, connected: true, connectedAt: new Date().toISOString() });
   });
 
   router.delete('/account/providers/muzo-data', identityCsrf, rateMuzoData, async (req, res) => {
