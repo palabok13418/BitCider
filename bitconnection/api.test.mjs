@@ -520,6 +520,32 @@ test('Muzo Data stores each user API key encrypted and supports search plus byte
   assert.ok(requests.some(request => request.url.startsWith('https://cdn.muzodata.example/')));
 });
 
+test('Muzo Data credentials can be saved against an authenticated BitCider identity', async t => {
+  const client = await harness(t, {
+    ciderAccount: true,
+    providerCredentialEncryptionConfigured: true
+  });
+  const response = await client.request('/account/providers/muzo-data', {
+    method: 'PUT',
+    headers: {
+      'X-BitConnection-Identity': 'bitcider',
+      'X-BitCider-CSRF': 'cider-test-csrf',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ apiKey: 'muzo-linked-user-api-key' })
+  });
+  const payload = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(payload));
+  assert.equal(payload.connected, true);
+
+  const status = await client.request('/account/providers/muzo-data', {
+    headers: { 'X-BitConnection-Identity': 'bitcider' }
+  });
+  const statusPayload = await status.json();
+  assert.equal(status.status, 200);
+  assert.equal(statusPayload.connected, true);
+});
+
 test('Muzo Data cannot be selected as the party source until an API key is connected', async t => {
   const client = await harness(t);
   const csrf = await csrfContext(client);
