@@ -102,6 +102,14 @@ For the Deplexo backend, use `npm start`. Deplexo supplies port 3000 through its
 
 ## BitMono source and search diagnostics
 
+## Muzo Data party source
+
+BitConnection can use **Muzo Data** as an optional party audio source. Each BitAccount identity supplies its own Muzo Data API key in **BitAccount Center → Party audio source → Muzo Data**. The key is encrypted with the configured Deplexo provider-credential encryption key and is never returned to the browser after it is saved. A user can replace or disconnect their own key without affecting other accounts.
+
+The party browser searches Muzo Data's YouTube Music catalogue and resolves the selected video ID through `/api/v1/stream/lossless`. Deplexo keeps the API key server-side, retrieves the FLAC URL, and relays audio with the required Bearer authorization and HTTP Range support; the raw API key and upstream CDN authorization header are not exposed to room guests. Muzo Data charges credits for catalogue/data lookups; its published documentation says FLAC streaming bytes do not count against the request quota. See [Muzo Data API documentation](https://data.kouzu.in/docs).
+
+Muzo Data is optional. BitMono, CCustom, and Cider continue to work independently. A Muzo Data key is required before that account can save Muzo Data as its default party source.
+
 BitMono is the free Monochrome-backed BitChord source. It does not use a Cider account or a personal addon key. Its search route queries both official Monochrome endpoints:
 
 - `GET /search?q=...` for unified search, including track entries exposed through `topResults`.
