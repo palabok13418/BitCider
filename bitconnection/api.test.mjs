@@ -409,6 +409,7 @@ test('Muzo Data stores each user API key encrypted and supports search plus byte
   const requests = [];
   const apiKey = 'muzo-test-user-api-key';
   const client = await harness(t, {
+    providerCredentialEncryptionConfigured: true,
     fetchImpl: async (url, options = {}) => {
       const target = String(url);
       const headers = new Headers(options.headers || {});
