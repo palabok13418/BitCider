@@ -74,7 +74,7 @@ test('health identifies Deplexo and independent BitConnection auth without Cider
   assert.equal(payload.capabilities.partyChat, 'text-images-and-giphy-gifs-enabled');
   assert.equal(payload.capabilities.memberModeration, 'kick-ban-and-host-promotion-enabled');
   assert.equal(payload.capabilities.playbackSourceBridge, 'bitmono-ccustom-cider-in-page-audio-element-over-webrtc');
-  assert.deepEqual(payload.capabilities.playbackSourceOptions, ['bitmono', 'ccustom', 'cider']);
+  assert.deepEqual(payload.capabilities.playbackSourceOptions, ['bitmono', 'ccustom', 'cider', 'muzodata']);
   assert.equal(payload.capabilities.appleMusicRecommendations, 'automatic-web-player-bearer-plus-subscriber-token-private-endpoint-experimental');
   assert.equal(payload.capabilities.bitMonoPlayback, 'in-page-audio-element-published-over-webrtc');
   assert.equal(payload.capabilities.synchronizedLyrics, 'not-connected');
@@ -403,6 +403,138 @@ test('BitConnection account choice is explicit when a BitCider account is also a
   assert.equal(linkedPayload.authenticated, true);
   assert.equal(linkedPayload.provider, 'BitCider');
   assert.equal(linkedPayload.identityMode, 'bitcider');
+});
+
+test('Muzo Data stores each user API key encrypted and supports search plus byte-range FLAC playback', async t => {
+  const requests = [];
+  const apiKey = 'muzo-test-user-api-key';
+  const client = await harness(t, {
+    fetchImpl: async (url, options = {}) => {
+      const target = String(url);
+      const headers = new Headers(options.headers || {});
+      requests.push({ url: target, headers, method: options.method || 'GET' });
+      if (target.startsWith('https://data.kouzu.in/ytm/search?')) {
+        assert.equal(headers.get('x-api-key'), apiKey);
+        return new Response(JSON.stringify({
+          results: [{
+            videoId: 'R-hYM3BqTbA',
+            title: 'Self Aware',
+            artists: [{ name: 'Temper City' }],
+            album: 'Example Album',
+            duration: '3:01',
+            thumbnails: [{ url: 'https://cdn.example.test/muzo-artwork.jpg' }]
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.startsWith('https://data.kouzu.in/api/v1/stream/lossless?')) {
+        assert.equal(headers.get('x-api-key'), apiKey);
+        return new Response(JSON.stringify({
+          id: 'R-hYM3BqTbA',
+          format: 'flac',
+          url: 'https://cdn.muzodata.example/audio/R-hYM3BqTbA.flac',
+          urls: ['https://cdn.muzodata.example']
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target === 'https://cdn.muzodata.example/audio/R-hYM3BqTbA.flac') {
+        assert.equal(headers.get('authorization'), 'Bearer ' + apiKey);
+        assert.equal(headers.get('range'), 'bytes=0-3');
+        return new Response('fLaC', {
+          status: 206,
+          headers: {
+            'content-type': 'audio/flac',
+            'content-length': '4',
+            'content-range': 'bytes 0-3/100',
+            'accept-ranges': 'bytes'
+          }
+        });
+      }
+      throw new Error('Unexpected Muzo Data request: ' + target);
+    }
+  });
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'Muzo Source Host', password: 'muzo-source-host-password' })
+  });
+  assert.equal(registered.status, 201);
+
+  const initialStatus = await client.request('/account/providers/muzo-data', { headers: csrf.headers });
+  const initialPayload = await initialStatus.json();
+  assert.equal(initialStatus.status, 200);
+  assert.equal(initialPayload.connected, false);
+  assert.equal(initialPayload.secureStorageConfigured, true);
+
+  const connected = await client.request('/account/providers/muzo-data', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({ apiKey })
+  });
+  assert.equal(connected.status, 200);
+  assert.equal((await connected.json()).connected, true);
+
+  const persisted = JSON.parse(fs.readFileSync(client.dataFile, 'utf8'));
+  const storedCredential = persisted.providerConnections['bitconnection:' + persisted.accounts[Object.keys(persisted.accounts)[0]].id]?.muzoData?.apiKeyEncrypted
+    || Object.values(persisted.providerConnections || {}).map(record => record?.muzoData?.apiKeyEncrypted).find(Boolean);
+  assert.ok(storedCredential, 'encrypted Muzo Data key is persisted');
+  assert.ok(!JSON.stringify(persisted).includes(apiKey), 'plain API key is not stored on disk');
+
+  const savedSource = await client.request('/account/playback-settings', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({ playbackSource: 'muzodata', customSourceManifestUrl: '' })
+  });
+  assert.equal(savedSource.status, 200);
+  assert.equal((await savedSource.json()).playbackSettings.playbackSource, 'muzodata');
+
+  const search = await client.request('/account/providers/muzo-data/search?q=Self%20Aware', {
+    headers: { Cookie: csrf.cookie }
+  });
+  const searchPayload = await search.json();
+  assert.equal(search.status, 200, JSON.stringify(searchPayload));
+  assert.equal(searchPayload.tracks[0].id, 'R-hYM3BqTbA');
+  assert.equal(searchPayload.tracks[0].title, 'Self Aware');
+  assert.equal(searchPayload.tracks[0].artist, 'Temper City');
+  assert.equal(searchPayload.tracks[0].durationSeconds, 181);
+  assert.equal(searchPayload.tracks[0].audioQuality, 'Lossless');
+
+  const prepared = await client.request('/account/providers/muzo-data/stream?id=R-hYM3BqTbA', {
+    headers: { Cookie: csrf.cookie }
+  });
+  const preparedPayload = await prepared.json();
+  assert.equal(prepared.status, 200, JSON.stringify(preparedPayload));
+  assert.equal(preparedPayload.format, 'flac');
+  assert.equal(preparedPayload.mimeType, 'audio/flac');
+  assert.equal(preparedPayload.url, '/api/bitconnection/account/providers/muzo-data/audio/R-hYM3BqTbA');
+
+  const audio = await client.request('/account/providers/muzo-data/audio/R-hYM3BqTbA', {
+    headers: { Cookie: csrf.cookie, Range: 'bytes=0-3' }
+  });
+  assert.equal(audio.status, 206);
+  assert.equal(audio.headers.get('content-type'), 'audio/flac');
+  assert.equal(audio.headers.get('accept-ranges'), 'bytes');
+  assert.equal(await audio.text(), 'fLaC');
+  assert.ok(requests.some(request => request.url.includes('/ytm/search?')));
+  assert.ok(requests.some(request => request.url.includes('/api/v1/stream/lossless?')));
+  assert.ok(requests.some(request => request.url.startsWith('https://cdn.muzodata.example/')));
+});
+
+test('Muzo Data cannot be selected as the party source until an API key is connected', async t => {
+  const client = await harness(t);
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'No Muzo Key Host', password: 'no-muzo-key-host-password' })
+  });
+  assert.equal(registered.status, 201);
+  const saved = await client.request('/account/playback-settings', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({ playbackSource: 'muzodata' })
+  });
+  assert.equal(saved.status, 409);
+  assert.equal((await saved.json()).error, 'MUZO_DATA_API_KEY_REQUIRED');
 });
 
 test('BitConnection requires authentication and a completed profile to create a room', async t => {
