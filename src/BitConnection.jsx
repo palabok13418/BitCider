@@ -1187,13 +1187,19 @@ function AccountManagementWindow() {
                       <button className="bc-account-remove" type="button" onClick={disconnectMuzoData} disabled={muzoDataBusy}>Disconnect</button>
                     </div>
                   )}
-                  <form className="bc-account-provider-form" onSubmit={saveMuzoDataApiKey}>
+                  <div className="bc-account-provider-form">
                     <label>
                       <span>{muzoDataStatus?.connected ? 'REPLACE MUZO DATA API KEY' : 'MUZO DATA API KEY'}</span>
                       <input
                         type="password"
                         value={muzoDataApiKey}
                         onChange={event => setMuzoDataApiKey(event.target.value)}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            void saveMuzoDataApiKey(event);
+                          }
+                        }}
                         autoComplete="off"
                         spellCheck={false}
                         placeholder="Paste your own Muzo Data API key"
@@ -1201,10 +1207,10 @@ function AccountManagementWindow() {
                         disabled={!muzoDataStatus?.secureStorageConfigured || muzoDataBusy}
                       />
                     </label>
-                    <button className="bc-primary-button" type="submit" disabled={!muzoDataApiKey.trim() || !muzoDataStatus?.secureStorageConfigured || muzoDataBusy}>
+                    <button className="bc-primary-button" type="button" onClick={saveMuzoDataApiKey} disabled={!muzoDataApiKey.trim() || !muzoDataStatus?.secureStorageConfigured || muzoDataBusy}>
                       {muzoDataBusy ? 'Saving…' : muzoDataStatus?.connected ? 'Update API key' : 'Connect Muzo Data'}
                     </button>
-                  </form>
+                  </div>
                 </div>
               )}
               <button className="bc-primary-button" type="submit" disabled={playbackSettingsBusy || (playbackSource === 'ccustom' && !customSourceManifestUrl.trim()) || (playbackSource === 'muzodata' && !muzoDataStatus?.connected)}>
