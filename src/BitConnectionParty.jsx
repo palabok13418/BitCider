@@ -309,7 +309,7 @@ function PartyRoomExperience({
   const appleMusicSongId = String(track?.appleMusicSongId || '');
   const appleMusicStorefront = /^[a-z]{2}$/.test(String(track?.appleMusicStorefront || '')) ? String(track.appleMusicStorefront) : 'us';
   const roomName = room?.roomName || roomState?.room?.roomName || 'Listening Party';
-  const sourceLabel = ({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider' }[playbackSource] || 'BitMono');
+  const sourceLabel = ({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider', muzodata: 'Muzo Data' }[playbackSource] || 'BitMono');
   const roomCode = room?.roomCode || roomState?.room?.roomCode || '';
   const roomData = roomState?.room || room || {};
   const bitChordRoomCode = String(
@@ -441,7 +441,7 @@ function PartyRoomExperience({
         setPlaybackMessage('Use the Apple Music player in the Browser panel for playback controls.');
       } else if (track?.source === 'apple-music') {
         throw new Error('Apple Music is available for catalogue discovery and lyrics. Find the track in ' + sourceLabel + ' to play it for the party.');
-      } else if (['bitmono', 'ccustom', 'cider'].includes(track?.source)) {
+      } else if (['bitmono', 'ccustom', 'cider', 'muzodata'].includes(track?.source)) {
         if (!isHost) throw new Error('Only the host can control the active party audio source.');
         if (action === 'next' || action === 'previous') {
           setPlaybackMessage('Use the selected source Browser to choose the next track.');
@@ -466,7 +466,7 @@ function PartyRoomExperience({
     }
     setProgressSeconds(next);
     try {
-      if (['bitmono', 'ccustom', 'cider'].includes(track?.source) && isHost) await onSeekPartySource(next);
+      if (['bitmono', 'ccustom', 'cider', 'muzodata'].includes(track?.source) && isHost) await onSeekPartySource(next);
       else if (track?.source === 'apple-music' && isHost) await onSeekAppleMusic(next);
       else await session?.updatePlayback?.({ positionSeconds: next });
       window.dispatchEvent(new CustomEvent('bitconnection:playback-control', {
@@ -842,9 +842,14 @@ function PartyRoomExperience({
     try {
       let url;
       let credentials = 'omit';
+      let headers = {};
       if (playbackSource === 'bitmono') {
         url = '/bitmono/search?' + new URLSearchParams({ q: query });
         credentials = 'same-origin';
+      } else if (playbackSource === 'muzodata') {
+        url = '/api/bitconnection/account/providers/muzo-data/search?' + new URLSearchParams({ q: query });
+        credentials = 'same-origin';
+        headers = browserIdentityHeaders;
       } else {
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error(playbackSource === 'cider'
@@ -855,14 +860,14 @@ function PartyRoomExperience({
         }
         url = base + '/search?' + new URLSearchParams({ q: query });
       }
-      const response = await fetch(url, { credentials, cache: 'no-store' });
+      const response = await fetch(url, { credentials, headers, cache: 'no-store' });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.message || payload.error || (playbackSource + ' search is unavailable.'));
       const tracks = playbackSource === 'bitmono'
         ? (Array.isArray(payload.tracks) ? payload.tracks.slice(0, 30) : [])
         : normalizeSourceSearchRows(payload);
       setBrowserSearchResults(tracks);
-      if (!tracks.length) setBrowserSearchError('No ' + ({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider' }[playbackSource] || 'audio source') + ' matches were found.');
+      if (!tracks.length) setBrowserSearchError('No ' + ({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider', muzodata: 'Muzo Data' }[playbackSource] || 'audio source') + ' matches were found.');
     } catch (error) {
       setBrowserSearchError(error.message || 'Could not search the selected audio source.');
     } finally {
@@ -883,6 +888,12 @@ function PartyRoomExperience({
         const response = await fetch('/bitmono/stream/' + encodeURIComponent(id) + '?quality=auto', { credentials: 'same-origin', cache: 'no-store' });
         payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || payload.error || 'BitMono could not prepare this track.');
+      } else if (playbackSource === 'muzodata') {
+        const response = await fetch('/api/bitconnection/account/providers/muzo-data/stream?' + new URLSearchParams({ id }), {
+          credentials: 'same-origin', headers: browserIdentityHeaders, cache: 'no-store'
+        });
+        payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.error || 'Muzo Data could not prepare this track.');
       } else {
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error('The selected source is not configured in BitAccount Center.');
@@ -893,7 +904,7 @@ function PartyRoomExperience({
         payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || payload.error || 'The selected add-on could not prepare this track.');
       }
-      const resolved = new URL(payload.url || payload.streamUrl || '', playbackSource === 'bitmono' ? window.location.origin : selectedSourceBaseUrl() + '/');
+      const resolved = new URL(payload.url || payload.streamUrl || '', ['bitmono', 'muzodata'].includes(playbackSource) ? window.location.origin : selectedSourceBaseUrl() + '/');
       if (playbackSource === 'bitmono' && !resolved.pathname.startsWith('/bitmono/audio/')) throw new Error('BitMono returned an invalid audio cache URL.');
       if (playbackSource !== 'bitmono' && resolved.protocol !== 'https:' && resolved.origin !== window.location.origin) throw new Error('The selected source returned an insecure stream URL.');
       const stream = {
@@ -914,7 +925,7 @@ function PartyRoomExperience({
       };
       if (!stream.track.title || !stream.track.artist || !Number.isFinite(stream.track.durationSeconds) || stream.track.durationSeconds <= 0) throw new Error('The selected source returned incomplete track metadata.');
       setBitMonoPrepared(previous => ({ ...previous, [id]: stream }));
-      setPlaybackMessage(({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider' }[playbackSource]) + ' audio is prepared and ready for the host.');
+      setPlaybackMessage(({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider', muzodata: 'Muzo Data' }[playbackSource]) + ' audio is prepared and ready for the host.');
       return stream;
     } catch (error) {
       setPlaybackMessage(error.message || 'Could not prepare this track.');
@@ -956,7 +967,7 @@ function PartyRoomExperience({
     try {
       setQueueBusy(true);
       await onPlayPartySourceTrack(prepared.track, prepared.url, prepared.mimeType, playbackSource);
-      setPlaybackMessage(({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider' }[playbackSource]) + ' is now playing for the party.');
+      setPlaybackMessage(({ bitmono: 'BitMono', ccustom: 'CCustom', cider: 'Cider', muzodata: 'Muzo Data' }[playbackSource]) + ' is now playing for the party.');
     } catch (error) {
       setPlaybackMessage(error.message || 'Could not start ' + sourceLabel + ' playback.');
     } finally { setQueueBusy(false); }
@@ -976,9 +987,14 @@ function PartyRoomExperience({
       const query = [item.title, item.artist].filter(Boolean).join(' ').trim();
       if (!query) throw new Error('This recommendation is missing a title or artist.');
       let url, credentials = 'omit';
+      let headers = {};
       if (playbackSource === 'bitmono') {
         url = '/bitmono/search?' + new URLSearchParams({ q: query });
         credentials = 'same-origin';
+      } else if (playbackSource === 'muzodata') {
+        url = '/api/bitconnection/account/providers/muzo-data/search?' + new URLSearchParams({ q: query });
+        credentials = 'same-origin';
+        headers = browserIdentityHeaders;
       } else {
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error('The selected source is not configured in BitAccount Center.');
@@ -990,7 +1006,7 @@ function PartyRoomExperience({
           : base + '/search?' + new URLSearchParams({ q: query });
         credentials = sourceHost === 'bitchord.confih.tech' || playbackSource === 'cider' ? 'same-origin' : 'omit';
       }
-      const response = await fetch(url, { credentials, cache: 'no-store' });
+      const response = await fetch(url, { credentials, headers, cache: 'no-store' });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.message || payload.error || (sourceLabel + ' search is unavailable.'));
       const tracks = playbackSource === 'bitmono' ? (Array.isArray(payload.tracks) ? payload.tracks : []) : normalizeSourceSearchRows(payload);
