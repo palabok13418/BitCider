@@ -24,7 +24,7 @@ import {
   WEBAUTHN_CHALLENGE_TTL_MS
 } from '../account-security.mjs';
 
-export const BITCONNECTION_API_VERSION = '2026-11-29-party-audio-sources-v10';
+export const BITCONNECTION_API_VERSION = '2026-11-29-party-audio-sources-v11';
 const COOKIE_NAME = 'bitconnection_session';
 const SESSION_PATTERN = /^[A-Za-z0-9_-]{40,50}$/;
 const PASSWORD_DUMMY = await createPasswordRecord(crypto.randomBytes(32).toString('base64url') + '-bitconnection-dummy');
@@ -211,6 +211,11 @@ function writeData(file, data) {
   const temporary = file + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
   fs.writeFileSync(temporary, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' });
   fs.renameSync(temporary, file);
+}
+
+function storageDiagnosticCode(error) {
+  const value = String(error?.code || error?.name || 'UNKNOWN').toUpperCase();
+  return /^[A-Z0-9_]{2,40}$/.test(value) ? value : 'UNKNOWN';
 }
 
 function createDataStore(file) {
@@ -568,6 +573,11 @@ export function createBitConnectionRouter({
           const current = latest.authSessions[hashSessionId(session.sessionId)];
           if (current?.accountId === session.accountId) current.lastSeenAt = active.lastSeenAt;
           return { ok: true };
+        }).catch(error => {
+          console.error('[BitConnection] Session activity update failed:', {
+            code: storageDiagnosticCode(error),
+            message: String(error?.message || 'Unknown storage error').slice(0, 240)
+          });
         });
       }
     }
@@ -605,8 +615,20 @@ export function createBitConnectionRouter({
   }
 
   function identityCsrf(req, res, next) {
-    if (req.get('x-bitconnection-identity') === 'bitcider') return requireCiderCsrf(req, res, next);
-    return bitConnectionCsrf(req, res, next);
+    try {
+      if (req.get('x-bitconnection-identity') === 'bitcider') return requireCiderCsrf(req, res, next);
+      return bitConnectionCsrf(req, res, next);
+    } catch (error) {
+      console.error('[BitConnection] Account CSRF validation failed:', {
+        code: storageDiagnosticCode(error),
+        message: String(error?.message || 'Unknown session storage error').slice(0, 240)
+      });
+      return res.status(500).json({
+        error: 'BITCONNECTION_CSRF_STORAGE_FAILED',
+        diagnosticCode: storageDiagnosticCode(error),
+        message: 'The account session could not be validated because its server-side key was unavailable. Check the Deplexo persistent data volume.'
+      });
+    }
   }
 
   function sha256(value) {
@@ -1555,16 +1577,28 @@ export function createBitConnectionRouter({
   }
 
   router.get('/account/providers/muzo-data', (req, res) => {
-    const identity = identityForRequest(req, res);
-    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center to manage Muzo Data.' });
-    const connection = storedMuzoDataConnection(store.read(), identity.identityId);
-    res.set('Cache-Control', 'private, no-store');
-    return res.json({
-      provider: 'Muzo Data',
-      connected: Boolean(connection?.apiKeyEncrypted),
-      connectedAt: connection?.connectedAt || null,
-      secureStorageConfigured: Boolean(providerCredentialEncryptionConfigured())
-    });
+    try {
+      const identity = identityForRequest(req, res);
+      if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center to manage Muzo Data.' });
+      const connection = storedMuzoDataConnection(store.read(), identity.identityId);
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        provider: 'Muzo Data',
+        connected: Boolean(connection?.apiKeyEncrypted),
+        connectedAt: connection?.connectedAt || null,
+        secureStorageConfigured: Boolean(providerCredentialEncryptionConfigured())
+      });
+    } catch (error) {
+      console.error('[Muzo Data] Could not read provider status:', {
+        code: storageDiagnosticCode(error),
+        message: String(error?.message || 'Unknown storage error').slice(0, 240)
+      });
+      return res.status(500).json({
+        error: 'MUZO_DATA_STATUS_READ_FAILED',
+        diagnosticCode: storageDiagnosticCode(error),
+        message: 'BitConnection could not read Muzo Data connection status. Check the Deplexo service logs.'
+      });
+    }
   });
 
   router.put('/account/providers/muzo-data', identityCsrf, rateMuzoData, async (req, res) => {
@@ -1604,13 +1638,14 @@ export function createBitConnectionRouter({
       // Never log the submitted API key or encrypted credential payload.
       console.error("[Muzo Data] Could not save a user's API key:", {
         name: String(error?.name || 'Error'),
-        code: String(error?.code || 'MUZO_DATA_CREDENTIAL_SAVE_FAILED'),
+        code: storageDiagnosticCode(error),
         message: String(error?.message || 'Unknown provider credential storage error').slice(0, 300)
       });
       if (res.headersSent) return res.end();
       return res.status(500).json({
         error: 'MUZO_DATA_CREDENTIAL_SAVE_FAILED',
-        message: 'Deplexo could not save your Muzo Data key. The server recorded a credential-storage diagnostic; retry once, then check the BitCider service logs if it persists.'
+        diagnosticCode: storageDiagnosticCode(error),
+        message: 'Deplexo could not save your Muzo Data key. Check the Deplexo persistent data volume and service logs.'
       });
     }
   });
@@ -2994,34 +3029,73 @@ export function createBitConnectionRouter({
     return res.json({ ok: true, profile });
   });
 
+  router.get('/account/playback-settings', (req, res) => {
+    try {
+      const identity = identityForRequest(req, res);
+      if (!identity) return res.status(401).json({ error: 'BITCONNECTION_ACCOUNT_REQUIRED' });
+      const profile = profileFor(store.read(), identity.identityId);
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        ok: true,
+        playbackSettings: {
+          playbackSource: PARTY_PLAYBACK_SOURCES.has(profile?.playbackSource) ? profile.playbackSource : 'bitmono',
+          customSourceManifestUrl: typeof profile?.customSourceManifestUrl === 'string' ? profile.customSourceManifestUrl : ''
+        }
+      });
+    } catch (error) {
+      console.error('[BitConnection] Could not read playback settings:', {
+        code: storageDiagnosticCode(error),
+        message: String(error?.message || 'Unknown storage error').slice(0, 240)
+      });
+      return res.status(500).json({
+        error: 'PLAYBACK_SETTINGS_READ_FAILED',
+        diagnosticCode: storageDiagnosticCode(error),
+        message: 'BitConnection could not read your saved playback settings. Check the Deplexo service logs.'
+      });
+    }
+  });
+
   router.put('/account/playback-settings', identityCsrf, async (req, res) => {
-    const identity = identityForRequest(req, res);
-    if (!identity) return res.status(401).json({ error: 'BITCONNECTION_ACCOUNT_REQUIRED' });
-    const playbackSource = String(req.body?.playbackSource || '');
-    if (!PARTY_PLAYBACK_SOURCES.has(playbackSource)) {
-      return res.status(400).json({ error: 'INVALID_PLAYBACK_SOURCE', message: 'Choose BitMono, CCustom, or Cider.' });
+    try {
+      const identity = identityForRequest(req, res);
+      if (!identity) return res.status(401).json({ error: 'BITCONNECTION_ACCOUNT_REQUIRED' });
+      const playbackSource = String(req.body?.playbackSource || '');
+      if (!PARTY_PLAYBACK_SOURCES.has(playbackSource)) {
+        return res.status(400).json({ error: 'INVALID_PLAYBACK_SOURCE', message: 'Choose BitMono, CCustom, Cider, or Muzo Data.' });
+      }
+      const customSourceManifestUrl = cleanCustomSourceManifestUrl(req.body?.customSourceManifestUrl);
+      if (customSourceManifestUrl === null) {
+        return res.status(400).json({ error: 'INVALID_CUSTOM_SOURCE_URL', message: 'CCustom needs a valid HTTPS BitChord-compatible manifest URL ending in /manifest.json.' });
+      }
+      if (playbackSource === 'ccustom' && !customSourceManifestUrl) {
+        return res.status(400).json({ error: 'CUSTOM_SOURCE_URL_REQUIRED', message: 'Enter your CCustom add-on manifest URL.' });
+      }
+      if (playbackSource === 'muzodata' && !storedMuzoDataConnection(store.read(), identity.identityId)?.apiKeyEncrypted) {
+        return res.status(409).json({ error: 'MUZO_DATA_API_KEY_REQUIRED', message: 'Connect your own Muzo Data API key before selecting Muzo Data as the party source.' });
+      }
+      const saved = await store.update(data => {
+        const profile = profileFor(data, identity.identityId);
+        if (!profile?.username) return { status: 409, error: 'BITCONNECTION_PROFILE_REQUIRED', message: 'Finish your profile before saving party audio settings.' };
+        profile.playbackSource = playbackSource;
+        profile.customSourceManifestUrl = customSourceManifestUrl;
+        profile.updatedAt = new Date().toISOString();
+        return { ok: true };
+      });
+      if (saved.status) return res.status(saved.status).json({ error: saved.error, message: saved.message });
+      res.set('Cache-Control', 'no-store');
+      return res.json({ ok: true, playbackSettings: { playbackSource, customSourceManifestUrl } });
+    } catch (error) {
+      console.error('[BitConnection] Could not save playback settings:', {
+        code: storageDiagnosticCode(error),
+        message: String(error?.message || 'Unknown storage error').slice(0, 240)
+      });
+      if (res.headersSent) return res.end();
+      return res.status(500).json({
+        error: 'PLAYBACK_SETTINGS_SAVE_FAILED',
+        diagnosticCode: storageDiagnosticCode(error),
+        message: 'BitConnection could not save your playback settings. Check the Deplexo persistent data volume and service logs.'
+      });
     }
-    const customSourceManifestUrl = cleanCustomSourceManifestUrl(req.body?.customSourceManifestUrl);
-    if (customSourceManifestUrl === null) {
-      return res.status(400).json({ error: 'INVALID_CUSTOM_SOURCE_URL', message: 'CCustom needs a valid HTTPS BitChord-compatible manifest URL ending in /manifest.json.' });
-    }
-    if (playbackSource === 'ccustom' && !customSourceManifestUrl) {
-      return res.status(400).json({ error: 'CUSTOM_SOURCE_URL_REQUIRED', message: 'Enter your CCustom add-on manifest URL.' });
-    }
-    if (playbackSource === 'muzodata' && !storedMuzoDataConnection(store.read(), identity.identityId)?.apiKeyEncrypted) {
-      return res.status(409).json({ error: 'MUZO_DATA_API_KEY_REQUIRED', message: 'Connect your own Muzo Data API key before selecting Muzo Data as the party source.' });
-    }
-    const saved = await store.update(data => {
-      const profile = profileFor(data, identity.identityId);
-      if (!profile?.username) return { status: 409, error: 'BITCONNECTION_PROFILE_REQUIRED', message: 'Finish your profile before saving party audio settings.' };
-      profile.playbackSource = playbackSource;
-      profile.customSourceManifestUrl = customSourceManifestUrl;
-      profile.updatedAt = new Date().toISOString();
-      return { ok: true };
-    });
-    if (saved.status) return res.status(saved.status).json({ error: saved.error, message: saved.message });
-    res.set('Cache-Control', 'no-store');
-    return res.json({ ok: true, playbackSettings: { playbackSource, customSourceManifestUrl } });
   });
 
   router.post('/rooms', identityCsrf, async (req, res) => {
