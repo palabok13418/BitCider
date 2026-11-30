@@ -950,3 +950,74 @@ test('BitMono page mode updates branding, tab metadata, and keeps the source URL
   assert.ok(backgroundSource.includes("if (mode === 'mono')"));
   assert.ok(backgroundSource.includes("colors={['#030303', '#151515'"));
 });
+
+test('BitMono bounds failed Monochrome requests and reaches Deezer without repeating timed-out variants', async t => {
+  const monochromeRequests = [];
+  const monochrome = http.createServer((request, _response) => {
+    const url = new URL(request.url, 'http://localhost');
+    monochromeRequests.push(url.pathname + url.search);
+    // Simulate an upstream that accepts connections but never answers.
+  });
+  const monoPort = await listen(monochrome);
+  t.after(() => {
+    monochrome.closeAllConnections?.();
+    return new Promise(resolve => monochrome.close(resolve));
+  });
+
+  const deezerRequests = [];
+  const deezer = http.createServer((request, response) => {
+    const url = new URL(request.url, 'http://localhost');
+    deezerRequests.push(url.pathname + url.search);
+    response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (url.pathname === '/search') {
+      response.end(JSON.stringify({
+        tracks: [{
+          id: 'timeout-fallback-1',
+          title: 'Mayonaka no Door (Stay with Me)',
+          artist: 'Miki Matsubara',
+          album: 'Pocket Park',
+          duration: 292,
+          artworkURL: 'https://images.example.invalid/mayonaka.jpg',
+          format: 'mp3',
+          audioQuality: 'HIGH'
+        }]
+      }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end(JSON.stringify({ error: 'not found' }));
+  });
+  const deezerPort = await listen(deezer);
+  t.after(() => {
+    deezer.closeAllConnections?.();
+    return new Promise(resolve => deezer.close(resolve));
+  });
+
+  const backend = await startBackend({
+    BITMONO_TRACKS_API_BASE: 'http://127.0.0.1:' + monoPort,
+    BITMONO_DEEZER_API_BASE: 'http://127.0.0.1:' + deezerPort,
+    BITMONO_UPSTREAM_TIMEOUT_MS: '250',
+    BITMONO_SEARCH_DEADLINE_MS: '2500'
+  });
+  t.after(() => backend.stop());
+
+  const startedAt = Date.now();
+  const search = await fetch(
+    backend.origin + '/bitmono/search?q=Mayonaka%20no%20Door%20Stay%20Mix&title=Mayonaka%20no%20Door&artist=Miki%20Matsubara'
+  );
+  const payload = await search.json();
+  const durationMs = Date.now() - startedAt;
+
+  assert.equal(search.status, 200, JSON.stringify(payload));
+  assert.equal(payload.tracks.length, 1);
+  assert.equal(payload.tracks[0].id, 'dzr_timeout-fallback-1');
+  assert.equal(payload.tracks[0].title, 'Mayonaka no Door (Stay with Me)');
+  assert.equal(monochromeRequests.length, 2, 'each Monochrome route should be attempted once after a timeout');
+  assert.ok(monochromeRequests.includes('/search?q=Mayonaka+no+Door+Stay+Mix'));
+  assert.ok(monochromeRequests.includes('/search/tracks?q=Mayonaka+no+Door+Stay+Mix&limit=40'));
+  assert.equal(deezerRequests.filter(path => path.startsWith('/search?')).length, 1);
+  assert.ok(durationMs < 2000, 'the failed primary provider should not consume multiple retry windows');
+  assert.match(backend.output(), /"event":"search.title_fallback_skipped"/);
+  assert.match(backend.output(), /"event":"search.fallback_selected"/);
+  assert.match(backend.output(), /"timedOut":true/);
+});
