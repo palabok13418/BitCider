@@ -2664,11 +2664,13 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
         durationMs,
         error: bitMonoLogText(error?.message || error, 180)
       });
-      // A timeout is already the full provider wait budget. Retrying it just
-      // doubles latency while the same upstream is still unresponsive.
-      const retryable = !bitMonoIsTimeoutError(error) && (
-        !Number.isInteger(error?.status)
-        || error.status === 408
+      // Fetch-level network errors (including aborted requests) are not
+      // retried: undici can wrap timeout causes in a generic TypeError, and
+      // repeating those requests only doubles latency during an outage.
+      // Retry once only when an upstream explicitly responds with a transient
+      // HTTP status, which is distinguishable from a transport timeout.
+      const retryable = Number.isInteger(error?.status) && (
+        error.status === 408
         || error.status === 425
         || error.status === 429
         || error.status >= 500
