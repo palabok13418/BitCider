@@ -58,7 +58,9 @@ Bot accounts are test identities. A generated BitCider bot has an Account Key an
 | `BITCIDER_ALLOWED_ORIGINS` | Optional comma-separated HTTPS origins if a custom Deplexo domain is used |
 | `BITCIDER_CIDER_REQUEST_TIMEOUT_MS` | Optional browser-bridge Cider request deadline, 1,000 to 30,000 ms; defaults to 20,000 ms |
 
-Deplexo mounts the app's durable data volume at `/data`. BitCider stores `connection.json` and a legacy CSRF-signing key under `/data/bitcider`; the dedicated Cider-token encryption key is configured separately as the `BITCIDER_ENCRYPTION_KEY` Deplexo secret. Back up the volume and keep a separate secure backup of the environment key before deleting or recreating the Deplexo app.
+Deplexo mounts the app's durable data volume at `/data`. BitCider stores `connection.json`, `bitconnection.json`, and the CSRF-signing keys under `/data/bitcider`; the dedicated Cider-token encryption key is configured separately as the `BITCIDER_ENCRYPTION_KEY` Deplexo secret.
+
+The Deplexo deployment uses the repository Dockerfile rather than the generated Node image. Its entrypoint performs a one-time ownership migration of the mounted `/data/bitcider` directory to UID/GID 1001, verifies that the unprivileged application user can write there, and then drops privileges before starting Node. This is required because Deplexo's image filesystem is read-only and the persistent data mount must be writable by the application user. Do not remove the ownership marker or change the app UID without repeating the ownership migration. Back up the volume and keep a separate secure backup of the environment key before deleting or recreating the Deplexo app.
 
 Keep `BITCIDER_PROXY_SECRET` out of Git, frontend build variables, and browser code. Set it as a secret in each gateway provider. The value on Deplexo must exactly match the value set on Netlify and Cloudflare.
 
@@ -79,7 +81,8 @@ If `/api/status` or `/api/connect` returns `403 LOCAL_ONLY`, redeploy the latest
 The current BitCider backend should report these API versions after deploying the latest `main` branch:
 
 - `GET https://YOUR-DEPLEXO-APP/health` should return `"apiVersion":"2026-11-24-account-center-v13"` and `"browserCiderBridgeSupported":true`.
-- `GET https://YOUR-DEPLEXO-APP/api/bitconnection/health` should return `"apiVersion":"2026-11-26-apple-ttml-web-player-v4"` and `"passkeyListing":"enabled"`. The `GET /api/bitconnection/passkeys` route should return HTTP 200 with an authenticated BitConnection session.
+- `GET https://YOUR-DEPLEXO-APP/api/bitconnection/health` should return `"apiVersion":"2026-11-29-party-audio-sources-v12"` and `"passkeyListing":"enabled"`. The `GET /api/bitconnection/passkeys` route should return HTTP 200 with an authenticated BitConnection session.
+- With an authenticated BitConnection or explicitly selected BitCider identity, `GET /api/bitconnection/account/playback-settings` should return HTTP 200 and the saved party audio source. A new profile defaults to `bitmono`.
 - The `/api/status` response reports the active browser bridge under `ciderRelay.online`.
 
 A 404 from `/api/bitconnection/passkeys` means the Deplexo backend is still running an older build without the current passkey-listing route. Redeploy the latest `main` branch on Deplexo.
