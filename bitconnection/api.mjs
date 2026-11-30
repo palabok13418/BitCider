@@ -188,29 +188,57 @@ function emptyData() {
 }
 
 function readData(file) {
+  let value;
   try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return emptyData();
-    return {
-      ...emptyData(),
-      ...value,
-      accounts: value.accounts && typeof value.accounts === 'object' ? value.accounts : {},
-      profiles: value.profiles && typeof value.profiles === 'object' ? value.profiles : {},
-      rooms: value.rooms && typeof value.rooms === 'object' ? value.rooms : {},
-      authSessions: value.authSessions && typeof value.authSessions === 'object' ? value.authSessions : {},
-      webauthnChallenges: value.webauthnChallenges && typeof value.webauthnChallenges === 'object' ? value.webauthnChallenges : {},
-      providerConnections: value.providerConnections && typeof value.providerConnections === 'object' ? value.providerConnections : {}
-    };
-  } catch {
-    return emptyData();
+    value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    // A new account store is empty. Permission, I/O, and corrupt-file errors
+    // must never be mistaken for an empty store or overwrite existing users.
+    if (error?.code === 'ENOENT') return emptyData();
+    if (error instanceof SyntaxError) {
+      throw Object.assign(new Error('BitConnection account data is not valid JSON.'), {
+        code: 'BITCONNECTION_STORE_CORRUPT',
+        cause: error
+      });
+    }
+    throw error;
   }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw Object.assign(new Error('BitConnection account data has an invalid root value.'), {
+      code: 'BITCONNECTION_STORE_INVALID'
+    });
+  }
+  return {
+    ...emptyData(),
+    ...value,
+    accounts: value.accounts && typeof value.accounts === 'object' && !Array.isArray(value.accounts) ? value.accounts : {},
+    profiles: value.profiles && typeof value.profiles === 'object' && !Array.isArray(value.profiles) ? value.profiles : {},
+    rooms: value.rooms && typeof value.rooms === 'object' && !Array.isArray(value.rooms) ? value.rooms : {},
+    authSessions: value.authSessions && typeof value.authSessions === 'object' && !Array.isArray(value.authSessions) ? value.authSessions : {},
+    webauthnChallenges: value.webauthnChallenges && typeof value.webauthnChallenges === 'object' && !Array.isArray(value.webauthnChallenges) ? value.webauthnChallenges : {},
+    providerConnections: value.providerConnections && typeof value.providerConnections === 'object' && !Array.isArray(value.providerConnections) ? value.providerConnections : {}
+  };
 }
 
 function writeData(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = file + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
-  fs.writeFileSync(temporary, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' });
-  fs.renameSync(temporary, file);
+  const directory = path.dirname(file);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = file + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
+  let descriptor;
+  try {
+    descriptor = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(descriptor, JSON.stringify(data, null, 2), 'utf8');
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptor = undefined;
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
+  }
 }
 
 function storageDiagnosticCode(error) {
