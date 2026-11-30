@@ -191,24 +191,38 @@ function migrateTokenEncryption() {
 const SESSION_COOKIE = 'bitcider_session';
 
 function readStore() {
+  let parsed;
   try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed?.addonKey || parsed?.ciderToken) {
-      return { sessions: { legacy: parsed }, accounts: {}, authSessions: {}, webauthnChallenges: {} };
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+  } catch (error) {
+    // Only a genuinely new store is empty. Never turn EACCES/EIO or malformed
+    // JSON into an empty account database and then overwrite user records.
+    if (error?.code === 'ENOENT') {
       return { sessions: {}, accounts: {}, authSessions: {}, webauthnChallenges: {} };
     }
-    return {
-      ...parsed,
-      sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
-      accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
-      authSessions: parsed.authSessions && typeof parsed.authSessions === 'object' ? parsed.authSessions : {},
-      webauthnChallenges: parsed.webauthnChallenges && typeof parsed.webauthnChallenges === 'object' ? parsed.webauthnChallenges : {}
-    };
-  } catch {
-    return { sessions: {}, accounts: {}, authSessions: {}, webauthnChallenges: {} };
+    if (error instanceof SyntaxError) {
+      throw Object.assign(new Error('BitCider account data is not valid JSON.'), {
+        code: 'BITCIDER_STORE_CORRUPT',
+        cause: error
+      });
+    }
+    throw error;
   }
+  if (parsed?.addonKey || parsed?.ciderToken) {
+    return { sessions: { legacy: parsed }, accounts: {}, authSessions: {}, webauthnChallenges: {} };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('BitCider account data has an invalid root value.'), {
+      code: 'BITCIDER_STORE_INVALID'
+    });
+  }
+  return {
+    ...parsed,
+    sessions: parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions) ? parsed.sessions : {},
+    accounts: parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts) ? parsed.accounts : {},
+    authSessions: parsed.authSessions && typeof parsed.authSessions === 'object' && !Array.isArray(parsed.authSessions) ? parsed.authSessions : {},
+    webauthnChallenges: parsed.webauthnChallenges && typeof parsed.webauthnChallenges === 'object' && !Array.isArray(parsed.webauthnChallenges) ? parsed.webauthnChallenges : {}
+  };
 }
 
 function migrateLegacyAccountUsernames() {
@@ -225,10 +239,23 @@ function migrateLegacyAccountUsernames() {
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const temp = STORE_FILE + '.tmp';
-  fs.writeFileSync(temp, JSON.stringify(store, null, 2), { mode: 0o600 });
-  fs.renameSync(temp, STORE_FILE);
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const temp = STORE_FILE + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
+  let descriptor;
+  try {
+    descriptor = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(descriptor, JSON.stringify(store, null, 2), 'utf8');
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptor = undefined;
+    fs.renameSync(temp, STORE_FILE);
+  } catch (error) {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+    try { fs.unlinkSync(temp); } catch {}
+    throw error;
+  }
 }
 
 let storeWriteQueue = Promise.resolve();
