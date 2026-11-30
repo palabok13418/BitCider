@@ -405,6 +405,26 @@ test('BitConnection account choice is explicit when a BitCider account is also a
   assert.equal(linkedPayload.identityMode, 'bitcider');
 });
 
+test('BitConnection refuses to treat corrupt persistent data as an empty account store', async t => {
+  const client = await harness(t);
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'Store Integrity Host', password: 'store-integrity-password' })
+  });
+  assert.equal(registered.status, 201);
+
+  fs.writeFileSync(client.dataFile, '{broken-json');
+  const status = await client.request('/account/providers/muzo-data', { headers: csrf.headers });
+  const payload = await status.json();
+  assert.equal(status.status, 500);
+  assert.equal(payload.error, 'MUZO_DATA_STATUS_READ_FAILED');
+  assert.equal(payload.diagnosticCode, 'BITCONNECTION_STORE_CORRUPT');
+  assert.equal(fs.readFileSync(client.dataFile, 'utf8'), '{broken-json',
+    'a failed read must not replace the existing account file with an empty store');
+});
+
 test('Muzo Data stores each user API key encrypted and supports search plus byte-range FLAC playback', async t => {
   const requests = [];
   const apiKey = 'muzo-test-user-api-key';
@@ -459,6 +479,11 @@ test('Muzo Data stores each user API key encrypted and supports search plus byte
     body: JSON.stringify({ username: 'Muzo Source Host', password: 'muzo-source-host-password' })
   });
   assert.equal(registered.status, 201);
+
+  const initialSettings = await client.request('/account/playback-settings', { headers: csrf.headers });
+  const initialSettingsPayload = await initialSettings.json();
+  assert.equal(initialSettings.status, 200);
+  assert.equal(initialSettingsPayload.playbackSettings.playbackSource, 'bitmono');
 
   const initialStatus = await client.request('/account/providers/muzo-data', { headers: csrf.headers });
   const initialPayload = await initialStatus.json();
