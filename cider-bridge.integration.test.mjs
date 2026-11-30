@@ -1012,7 +1012,7 @@ test('BitMono bounds failed Monochrome requests and reaches Deezer without repea
   assert.equal(payload.tracks.length, 1);
   assert.equal(payload.tracks[0].id, 'dzr_timeout-fallback-1');
   assert.equal(payload.tracks[0].title, 'Mayonaka no Door (Stay with Me)');
-  assert.equal(monochromeRequests.length, 2, 'each Monochrome route should be attempted once after a timeout');
+  assert.equal(monochromeRequests.length, 2, 'each Monochrome route should be attempted once after a timeout; requests=' + JSON.stringify(monochromeRequests) + '\\n' + backend.output());
   assert.ok(monochromeRequests.includes('/search?q=Mayonaka+no+Door+Stay+Mix'));
   assert.ok(monochromeRequests.includes('/search/tracks?q=Mayonaka+no+Door+Stay+Mix&limit=40'));
   assert.equal(deezerRequests.filter(path => path.startsWith('/search?')).length, 1);
