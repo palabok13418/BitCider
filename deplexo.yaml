@@ -2,10 +2,7 @@ version: 1
 type: web
 
 build:
-  framework: auto
-  install: npm install
-  command: npm run build
+  framework: dockerfile
 
 run:
-  command: node server.mjs
   port: 3000
