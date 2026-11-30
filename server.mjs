@@ -2290,7 +2290,15 @@ const BITMONO_QUALITY_OPTIONS = Object.freeze([
   { value: 'low', label: 'Low' }
 ]);
 const BITMONO_SEARCH_CACHE_TTL_MS = 15000;
-const BITMONO_UPSTREAM_TIMEOUT_MS = 9000;
+function bitMonoEnvMilliseconds(name, fallback, minimum, maximum) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value)
+    ? Math.min(maximum, Math.max(minimum, Math.round(value)))
+    : fallback;
+}
+const BITMONO_UPSTREAM_TIMEOUT_MS = bitMonoEnvMilliseconds('BITMONO_UPSTREAM_TIMEOUT_MS', 9000, 250, 15000);
+// Keep the backend deadline below BitChord's 20-second client-side search abort.
+const BITMONO_SEARCH_DEADLINE_MS = bitMonoEnvMilliseconds('BITMONO_SEARCH_DEADLINE_MS', 17500, 1000, 19000);
 const BITMONO_AUDIO_CACHE_DIR = String(process.env.BITMONO_AUDIO_CACHE_DIR || path.join(DATA_DIR, 'bitmono-audio-cache'));
 const BITMONO_AUDIO_CACHE_TTL_MS = Math.max(60_000, Number(process.env.BITMONO_AUDIO_CACHE_TTL_MS || 7 * 24 * 60 * 60 * 1000));
 const BITMONO_AUDIO_CACHE_MAX_BYTES = Math.max(32 * 1024 * 1024, Number(process.env.BITMONO_AUDIO_CACHE_MAX_BYTES || 1024 * 1024 * 1024));
@@ -2330,6 +2338,33 @@ function bitMonoPushDiagnostic(requestContext, event, fields = {}) {
   if (!Array.isArray(diagnostics)) return;
   diagnostics.push({ event, ...fields });
   if (diagnostics.length > 32) diagnostics.splice(0, diagnostics.length - 32);
+}
+
+function bitMonoSearchRemainingMs(requestContext = {}) {
+  const deadlineAt = Number(requestContext?.deadlineAt);
+  return Number.isFinite(deadlineAt) && deadlineAt > 0
+    ? Math.max(0, deadlineAt - Date.now())
+    : Infinity;
+}
+
+function bitMonoSearchRequestTimeoutMs(requestContext = {}) {
+  const remainingMs = bitMonoSearchRemainingMs(requestContext);
+  if (remainingMs <= 100) {
+    const error = new Error('BitMono search deadline exhausted before the next provider request.');
+    error.name = 'TimeoutError';
+    error.code = 'BITMONO_SEARCH_DEADLINE_EXCEEDED';
+    throw error;
+  }
+  return Math.max(100, Math.min(BITMONO_UPSTREAM_TIMEOUT_MS, remainingMs));
+}
+
+function bitMonoIsTimeoutError(error) {
+  const message = String(error?.message || error || '');
+  return error?.name === 'TimeoutError'
+    || error?.name === 'AbortError'
+    || error?.code === 'ABORT_ERR'
+    || error?.code === 'UND_ERR_CONNECT_TIMEOUT'
+    || /aborted due to timeout|timed? out|deadline exhausted/i.test(message);
 }
 
 function bitMonoRememberTrack(id, metadata) {
@@ -2517,17 +2552,20 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
   let lastError = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const startedAt = Date.now();
-    bitMonoLog('info', 'upstream.request', {
-      requestId,
-      endpoint,
-      attempt,
-      query: bitMonoLogText(query),
-      queryLength: query.length,
-      bitChordTitle: bitMonoLogText(requestContext.title, 140),
-      bitChordArtist: bitMonoLogText(requestContext.artist, 140)
-    });
-
+    let timeoutMs = BITMONO_UPSTREAM_TIMEOUT_MS;
     try {
+      timeoutMs = bitMonoSearchRequestTimeoutMs(requestContext);
+      bitMonoLog('info', 'upstream.request', {
+        requestId,
+        endpoint,
+        attempt,
+        timeoutMs,
+        query: bitMonoLogText(query),
+        queryLength: query.length,
+        bitChordTitle: bitMonoLogText(requestContext.title, 140),
+        bitChordArtist: bitMonoLogText(requestContext.artist, 140)
+      });
+
       const response = await fetch(url, {
         headers: {
           Accept: 'application/json',
@@ -2536,7 +2574,7 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
           Referer: 'https://monochrome.st/',
           'Accept-Language': 'en-US,en;q=0.9'
         },
-        signal: AbortSignal.timeout(BITMONO_UPSTREAM_TIMEOUT_MS)
+        signal: AbortSignal.timeout(timeoutMs)
       });
 
       const rawBody = await response.text();
@@ -2612,17 +2650,22 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
         durationMs,
         error: bitMonoLogText(error?.message || error, 180)
       });
-      const retryable = !Number.isInteger(error?.status)
+      // A timeout is already the full provider wait budget. Retrying it just
+      // doubles latency while the same upstream is still unresponsive.
+      const retryable = !bitMonoIsTimeoutError(error) && (
+        !Number.isInteger(error?.status)
         || error.status === 408
         || error.status === 425
         || error.status === 429
-        || error.status >= 500;
+        || error.status >= 500
+      );
       if (retryable && attempt < 2) {
         bitMonoLog('warn', 'upstream.retry', {
           requestId,
           endpoint,
           attempt,
           durationMs,
+          timeoutMs,
           error: bitMonoLogText(error?.message || error, 180)
         });
         await new Promise(resolve => setTimeout(resolve, 300 * attempt));
@@ -2634,6 +2677,8 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
         attempt,
         durationMs,
         status: Number.isInteger(error?.status) ? error.status : null,
+        timeoutMs,
+        timedOut: bitMonoIsTimeoutError(error),
         error: bitMonoLogText(error?.message || error, 180)
       });
     }
@@ -2719,7 +2764,11 @@ async function fetchBitMonoTracksSearch(query, requestId, requestContext = {}) {
   // indexes; when it produces fewer than five unique tracks, re-run both
   // official search routes with the title alone and let BitChord's matcher
   // score candidates using its original title + artist metadata.
-  if (titleFallbackAvailable && primaryResultCount < 5) {
+  const shouldRunTitleFallback = titleFallbackAvailable
+    && primary.successes.length > 0
+    && primaryResultCount < 5
+    && bitMonoSearchRemainingMs(requestContext) > 1000;
+  if (shouldRunTitleFallback) {
     bitMonoLog('info', 'search.title_fallback_started', {
       requestId,
       combinedQuery: bitMonoLogText(query),
@@ -2740,13 +2789,27 @@ async function fetchBitMonoTracksSearch(query, requestId, requestContext = {}) {
       mergedResultCount: tracksById.size,
       endpointsSucceeded: fallback.successes.map(response => response.endpoint)
     });
+  } else if (titleFallbackAvailable && primary.successes.length === 0) {
+    // Don't replay the same failing provider requests with a second query.
+    // Move directly to the independent Deezer fallback instead.
+    bitMonoLog('warn', 'search.title_fallback_skipped', {
+      requestId,
+      reason: 'primary_upstreams_failed',
+      remainingMs: Math.floor(bitMonoSearchRemainingMs(requestContext))
+    });
+  } else if (titleFallbackAvailable && primaryResultCount < 5) {
+    bitMonoLog('warn', 'search.title_fallback_skipped', {
+      requestId,
+      reason: 'search_deadline_budget_low',
+      remainingMs: Math.floor(bitMonoSearchRemainingMs(requestContext))
+    });
   }
 
   const tracks = [...tracksById.values()].slice(0, 60);
   bitMonoLog(tracks.length ? 'info' : 'warn', tracks.length ? 'search.merged' : 'search.upstream_empty', {
     requestId,
     query: bitMonoLogText(query),
-    titleFallbackUsed: titleFallbackAvailable && primaryResultCount < 5,
+    titleFallbackUsed: shouldRunTitleFallback,
     endpointsAttempted: endpoints,
     endpointsSucceeded: [...new Set(allSuccesses.map(response => response.endpoint))],
     endpointFailures: allFailures,
@@ -2766,7 +2829,9 @@ async function fetchBitMonoTracksSearch(query, requestId, requestContext = {}) {
 
   if (tracks.length) return tracks;
   let fallbackTracks = await fetchBitMonoDeezerFallback(query, requestId, requestContext);
-  if (!fallbackTracks.length && titleHint && titleHint.normalize('NFKC').toLowerCase() !== normalizedQuery) {
+  if (!fallbackTracks.length && !requestContext.deezerFailure && titleHint
+    && titleHint.normalize('NFKC').toLowerCase() !== normalizedQuery
+    && bitMonoSearchRemainingMs(requestContext) > 1000) {
     bitMonoLog('info', 'fallback.deezer.title_retry', { requestId, titleQuery: bitMonoLogText(titleHint) });
     fallbackTracks = await fetchBitMonoDeezerFallback(titleHint, requestId, requestContext);
   }
@@ -2774,8 +2839,9 @@ async function fetchBitMonoTracksSearch(query, requestId, requestContext = {}) {
     bitMonoLog('info', 'search.fallback_selected', { requestId, provider: 'deezer', resultCount: fallbackTracks.length });
     return fallbackTracks;
   }
-  if (!allSuccesses.length) {
-    throw new Error('Monochrome and Deezer search endpoints failed: ' + allFailures.join(' | '));
+  if (!allSuccesses.length && !requestContext.deezerSucceeded) {
+    const providerFailures = [...allFailures, ...(requestContext.deezerFailures || [])].filter(Boolean);
+    throw new Error('Monochrome and Deezer search endpoints failed: ' + providerFailures.join(' | '));
   }
   bitMonoLog('warn', 'search.all_providers_empty', { requestId, providers: ['monochrome', 'deezer'] });
   return [];
@@ -2788,17 +2854,33 @@ async function fetchBitMonoDeezerFallback(query, requestId, requestContext = {})
   const url = new URL('/search', BITMONO_DEEZER_API_BASE);
   url.searchParams.set('q', query);
   url.searchParams.set('quality', 'HIGH');
-  bitMonoLog('info', 'fallback.deezer.request', { requestId, query: bitMonoLogText(query), title: bitMonoLogText(requestContext.title, 120), artist: bitMonoLogText(requestContext.artist, 120) });
   try {
-    const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(BITMONO_UPSTREAM_TIMEOUT_MS) });
+    const timeoutMs = bitMonoSearchRequestTimeoutMs(requestContext);
+    bitMonoLog('info', 'fallback.deezer.request', {
+      requestId,
+      query: bitMonoLogText(query),
+      title: bitMonoLogText(requestContext.title, 120),
+      artist: bitMonoLogText(requestContext.artist, 120),
+      timeoutMs
+    });
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     if (!response.ok) {
-      bitMonoLog('warn', 'fallback.deezer.http_error', { requestId, status: response.status });
+      const message = 'Deezer search returned HTTP ' + response.status + '.';
+      requestContext.deezerFailures ||= [];
+      requestContext.deezerFailures.push(message);
+      requestContext.deezerFailure = message;
+      bitMonoLog('warn', 'fallback.deezer.http_error', { requestId, status: response.status, timeoutMs });
       bitMonoPushDiagnostic(requestContext, 'deezer.http_error', {
         status: response.status, durationMs: Date.now() - startedAt
       });
       return [];
     }
     const payload = await response.json();
+    requestContext.deezerSucceeded = true;
+    requestContext.deezerFailure = null;
     const candidates = extractBitMonoTrackCandidates(payload);
     const tracks = [];
     for (const candidate of candidates) {
@@ -2824,9 +2906,18 @@ async function fetchBitMonoDeezerFallback(query, requestId, requestContext = {})
     return tracks.slice(0, 60);
   } catch (error) {
     const durationMs = Date.now() - startedAt;
-    bitMonoLog('warn', 'fallback.deezer.failed', { requestId, error: bitMonoLogText(error?.message || error, 180), durationMs });
+    const message = bitMonoLogText(error?.message || error, 180) || 'Deezer search failed.';
+    requestContext.deezerFailures ||= [];
+    requestContext.deezerFailures.push(message);
+    requestContext.deezerFailure = message;
+    bitMonoLog('warn', 'fallback.deezer.failed', {
+      requestId,
+      error: message,
+      timedOut: bitMonoIsTimeoutError(error),
+      durationMs
+    });
     bitMonoPushDiagnostic(requestContext, 'deezer.failed', {
-      durationMs, error: bitMonoLogText(error?.message || error, 180)
+      durationMs, timedOut: bitMonoIsTimeoutError(error), error: message
     });
     return [];
   }
@@ -3317,6 +3408,8 @@ app.get('/bitmono/search', bitMonoSearchRateLimit, async (req, res) => {
     bitChordArtist: bitMonoLogText(requestedArtist, 140),
     quality: bitMonoLogText(req.query.quality || 'auto', 48),
     atmos: bitMonoLogText(req.query.atmos || '', 24),
+    searchDeadlineMs: BITMONO_SEARCH_DEADLINE_MS,
+    upstreamTimeoutMs: BITMONO_UPSTREAM_TIMEOUT_MS,
     userAgent: bitMonoLogText(req.get('user-agent') || '', 110)
   });
 
@@ -3356,7 +3449,8 @@ app.get('/bitmono/search', bitMonoSearchRateLimit, async (req, res) => {
     } else {
       pending = fetchBitMonoTracksSearch(query, requestId, {
         title: requestedTitle,
-        artist: requestedArtist
+        artist: requestedArtist,
+        deadlineAt: Date.now() + BITMONO_SEARCH_DEADLINE_MS
       });
       bitMonoSearchInFlight.set(cacheKey, pending);
     }
