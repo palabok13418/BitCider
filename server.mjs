@@ -2359,12 +2359,26 @@ function bitMonoSearchRequestTimeoutMs(requestContext = {}) {
 }
 
 function bitMonoIsTimeoutError(error) {
-  const message = String(error?.message || error || '');
-  return error?.name === 'TimeoutError'
-    || error?.name === 'AbortError'
-    || error?.code === 'ABORT_ERR'
-    || error?.code === 'UND_ERR_CONNECT_TIMEOUT'
-    || /aborted due to timeout|timed? out|deadline exhausted/i.test(message);
+  // Node's fetch can expose an abort as "TypeError: fetch failed" and put
+  // the actual Undici timeout/abort in error.cause. Walk the bounded cause
+  // chain so a wrapped timeout is never retried as a generic network error.
+  const pending = [error];
+  const seen = new Set();
+  while (pending.length && seen.size < 8) {
+    const current = pending.shift();
+    if (!current || (typeof current !== 'object' && typeof current !== 'function') || seen.has(current)) continue;
+    seen.add(current);
+    const name = String(current.name || '');
+    const code = String(current.code || '');
+    const message = String(current.message || current || '');
+    if (name === 'TimeoutError' || name === 'AbortError'
+      || code === 'ABORT_ERR' || code === 'UND_ERR_CONNECT_TIMEOUT'
+      || code === 'UND_ERR_HEADERS_TIMEOUT' || /(?:abort|timed? out|deadline exhausted|timeout)/i.test(message)) {
+      return true;
+    }
+    if (current.cause) pending.push(current.cause);
+  }
+  return false;
 }
 
 function bitMonoRememberTrack(id, metadata) {
