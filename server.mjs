@@ -2697,6 +2697,9 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
         timedOut: bitMonoIsTimeoutError(error),
         error: bitMonoLogText(error?.message || error, 180)
       });
+      // Stop here when this error is not eligible for the explicit HTTP retry.
+      // Without this break, the for-loop silently issued attempt 2 anyway.
+      break;
     }
   }
   throw lastError || new Error('Monochrome ' + endpoint + ' search failed.');
