@@ -2687,6 +2687,9 @@ async function fetchBitMonoSearchEndpoint(endpoint, query, requestId, requestCon
 }
 
 async function fetchBitMonoTracksSearch(query, requestId, requestContext = {}) {
+  if (!Number.isFinite(Number(requestContext.deadlineAt)) || Number(requestContext.deadlineAt) <= 0) {
+    requestContext.deadlineAt = Date.now() + BITMONO_SEARCH_DEADLINE_MS;
+  }
   // The modern Monochrome client exposes both the focused track route and a
   // unified search route. Unified search contains topResults in some responses,
   // which can hold the exact song even when the focused list ranks it lower.
