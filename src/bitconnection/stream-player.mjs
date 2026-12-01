@@ -4,6 +4,10 @@ const HLS_MIME_TYPES = new Set([
   'audio/mpegurl',
   'audio/x-mpegurl'
 ]);
+const DASH_MIME_TYPES = new Set([
+  'application/dash+xml',
+  'video/vnd.iptvforum.dash.mpd'
+]);
 
 function parseUrl(value) {
   try {
@@ -18,6 +22,13 @@ export function isHlsStream(source, mimeType = '') {
   const pathname = url?.pathname || '';
   const mime = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
   return /\.m3u8$/i.test(pathname) || HLS_MIME_TYPES.has(mime);
+}
+
+export function isDashStream(source, mimeType = '') {
+  const url = parseUrl(source);
+  const pathname = url?.pathname || '';
+  const mime = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+  return /\.mpd$/i.test(pathname) || DASH_MIME_TYPES.has(mime);
 }
 
 function isSecureServiceUrl(value, label) {
@@ -130,13 +141,43 @@ function clearMediaSource(media) {
   }
 }
 
+async function attachClearDashStream(media, url, onError) {
+  const module = await import('shaka-player');
+  const shaka = module.default || module;
+  shaka.polyfill?.installAll?.();
+  if (shaka.Player?.isBrowserSupported && !shaka.Player.isBrowserSupported()) {
+    throw new Error('This browser does not support the DASH playback engine.');
+  }
+  const player = new shaka.Player();
+  player.addEventListener?.('error', event => {
+    const detail = event?.detail || event;
+    onError(detail instanceof Error ? detail : new Error('DASH playback encountered an error.'));
+  });
+  try {
+    await player.attach(media);
+    await player.load(url.href);
+    return {
+      engine: 'shaka-dash',
+      player,
+      async destroy() {
+        await player.destroy();
+        clearMediaSource(media);
+      }
+    };
+  } catch (error) {
+    await player.destroy().catch(() => {});
+    clearMediaSource(media);
+    throw error;
+  }
+}
+
 /**
  * Attach an audio or video source to the BitCider media element.
  *
  * HLS.js handles clear HLS where Media Source Extensions are available.
- * Shaka handles FairPlay only when the content provider supplies its own
- * authorized license endpoint and server certificate. This intentionally
- * does not treat an Apple Music Media-User-Token as a FairPlay license key.
+ * Shaka handles clear DASH and provider-authorized FairPlay. FairPlay is
+ * enabled only when the content provider supplies its own authorized license
+ * endpoint and server certificate; a Music User Token is not a license key.
  */
 export async function attachBitCiderStream(media, source, {
   mimeType = '',
@@ -153,7 +194,8 @@ export async function attachBitCiderStream(media, source, {
   }
 
   const hls = isHlsStream(url.href, mimeType);
-  if (!hls) {
+  const dash = isDashStream(url.href, mimeType);
+  if (!hls && !dash) {
     media.src = url.href;
     media.load();
     return {
@@ -161,6 +203,8 @@ export async function attachBitCiderStream(media, source, {
       async destroy() { clearMediaSource(media); }
     };
   }
+
+  if (dash && !fairPlay) return attachClearDashStream(media, url, onError);
 
   if (fairPlay) {
     const fairPlayConfig = validateFairPlayConfig(fairPlay);
