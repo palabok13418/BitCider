@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import './bitconnection-party.css';
 import { qrcodegen } from './qrcodegen';
+import { normalizeMusicMatchText, rankCustomAddonRecommendationTracks } from './bitconnection/addon-matcher.mjs';
 
 
 function Icon({ name, size = 18, className = '' }) {
@@ -1060,7 +1061,33 @@ function PartyRoomExperience({
       const response = await fetch(url, { credentials, headers, cache: 'no-store' });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.message || payload.error || (sourceLabel + ' search is unavailable.'));
-      const tracks = playbackSource === 'bitmono' ? (Array.isArray(payload.tracks) ? payload.tracks : []) : normalizeSourceSearchRows(payload);
+      let tracks = playbackSource === 'bitmono' ? (Array.isArray(payload.tracks) ? payload.tracks : []) : normalizeSourceSearchRows(payload);
+      if (playbackSource === 'ccustom') {
+        tracks = rankCustomAddonRecommendationTracks(tracks, item);
+        const titleQuery = String(item.title || item.name || '').trim();
+        // BitChord's own TrackMatcher asks title+artist first, then title-only
+        // when the combined search did not produce a valid recording match.
+        if (!tracks.length && titleQuery
+          && normalizeMusicMatchText(titleQuery) !== normalizeMusicMatchText(query)) {
+          try {
+            const retryUrl = '/api/bitconnection/account/playback-settings/custom-source/search?' + new URLSearchParams({
+              q: titleQuery,
+              title: titleQuery,
+              artist: String(item.artist || item.artistName || '')
+            });
+            const retryResponse = await fetch(retryUrl, {
+              credentials: 'same-origin', headers: browserIdentityHeaders, cache: 'no-store'
+            });
+            if (retryResponse.ok) {
+              const retryPayload = await retryResponse.json().catch(() => ({}));
+              tracks = rankCustomAddonRecommendationTracks(normalizeSourceSearchRows(retryPayload), item);
+            }
+          } catch {
+            // The first search already failed identity matching; keep it a
+            // miss rather than selecting an unverified first result.
+          }
+        }
+      }
       const appleMusicSongId = item.type === 'songs' || item.type === 'song'
         ? (/^[0-9]{1,20}$/.test(String(item.id || '')) ? String(item.id) : '') : '';
       const appleMusicStorefront = storefrontFromAppleUrl(item.url);
