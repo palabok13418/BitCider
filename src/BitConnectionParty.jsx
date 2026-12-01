@@ -961,7 +961,9 @@ function PartyRoomExperience({
         },
         format: String(payload.format || track.format || ''),
         quality: String(payload.audioQuality || payload.quality || track.audioQuality || ''),
-        mimeType: String(payload.mimeType || payload.contentType || track.mimeType || '')
+        mimeType: String(payload.mimeType || payload.contentType || track.mimeType
+          || (String(payload.manifest || '').toLowerCase() === 'dash' ? 'application/dash+xml'
+            : (String(payload.manifest || '').toLowerCase() === 'hls' ? 'application/vnd.apple.mpegurl' : '')))
       };
       if (!stream.track.title || !stream.track.artist || !Number.isFinite(stream.track.durationSeconds) || stream.track.durationSeconds <= 0) throw new Error('The selected source returned incomplete track metadata.');
       setBitMonoPrepared(previous => ({ ...previous, [id]: stream }));
