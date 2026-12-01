@@ -3,7 +3,7 @@ FROM node:22-alpine
 WORKDIR /app
 
 # The Deplexo data volume is mounted at runtime. Keep the image build reproducible
-# and install the tiny privilege-drop utility used by the startup entrypoint.
+# and install the small privilege-drop utility used by the startup entrypoint.
 RUN apk add --no-cache su-exec
 
 COPY package*.json ./
@@ -26,8 +26,8 @@ ENV BITCIDER_DATA_DIR=/data/bitcider
 
 EXPOSE 3000
 
-# The short root startup step repairs ownership on the mounted persistent volume,
-# then immediately starts Node as the unprivileged UID 1001.
+# The entrypoint verifies UID 1001 volume access, attempts ownership repair
+# only when required, then starts Node as the unprivileged application user.
 USER root
 ENTRYPOINT ["/usr/local/bin/deplexo-entrypoint.sh"]
 CMD ["node", "server.mjs"]
