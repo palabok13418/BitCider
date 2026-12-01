@@ -809,9 +809,17 @@ function PartyRoomExperience({
       return base.endsWith('/') ? base.slice(0, -1) : base;
     }
     if (playbackSource === 'ccustom') {
-      const manifest = String(customSourceManifestUrl || '').trim();
-      const suffix = '/manifest.json';
-      return manifest.endsWith(suffix) ? manifest.slice(0, -suffix.length) : '';
+      const raw = String(customSourceManifestUrl || '').trim().replace(/\\/+$/, '');
+      if (!raw) return '';
+      try {
+        const parsed = new URL(raw);
+        if (parsed.pathname.endsWith('/manifest.json')) {
+          parsed.pathname = parsed.pathname.slice(0, -'/manifest.json'.length) || '/';
+        }
+        return parsed.origin + parsed.pathname.replace(/\\/$/, '');
+      } catch {
+        return '';
+      }
     }
     return '';
   }
@@ -820,15 +828,25 @@ function PartyRoomExperience({
     const rows = Array.isArray(payload?.tracks) ? payload.tracks
       : Array.isArray(payload?.results) ? payload.results
         : Array.isArray(payload?.data?.tracks) ? payload.data.tracks : [];
+    const text = value => {
+      if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
+      if (Array.isArray(value)) return value.map(text).filter(Boolean).join(', ');
+      if (value && typeof value === 'object') return text(value.name || value.title || value.displayName || value.artistName || '');
+      return '';
+    };
     return rows.slice(0, 30).map(row => ({
       ...row,
-      id: String(row.id || row.trackId || row.catalogId || ''),
-      title: String(row.title || row.name || row.attributes?.name || ''),
-      artist: String(row.artist || row.artistName || row.attributes?.artistName || ''),
-      album: String(row.album || row.albumName || row.attributes?.albumName || ''),
-      duration: Number(row.duration || row.durationSeconds || (row.durationInMillis ? row.durationInMillis / 1000 : 0)),
-      thumbnailUrl: String(row.thumbnailUrl || row.artworkURL || row.artworkUrl || row.artwork || row.attributes?.artwork?.url || ''),
-      audioQuality: String(row.audioQuality || row.quality || '')
+      id: String(row.id || row.trackId || row.track_id || row.catalogId || ''),
+      title: text(row.title || row.name || row.trackTitle || row.attributes?.name),
+      artist: text(row.artist || row.artistName || row.artists || row.artistNames || row.author || row.attributes?.artistName),
+      album: text(row.album || row.albumTitle || row.albumName || row.attributes?.albumName),
+      duration: Number(row.duration || row.durationSeconds || row.durationSec || row.durationInSeconds
+        || (row.durationInMillis ? row.durationInMillis / 1000 : 0)
+        || (row.durationMs ? row.durationMs / 1000 : 0)),
+      thumbnailUrl: String(row.thumbnailUrl || row.artworkURL || row.artworkUrl || row.artwork || row.cover
+        || row.albumArtworkURL || row.attributes?.artwork?.url || ''),
+      audioQuality: String(row.audioQuality || row.quality || ''),
+      format: String(row.format || row.codec || row.container || '')
     })).filter(row => row.id && row.title && row.artist);
   }
 
@@ -850,12 +868,15 @@ function PartyRoomExperience({
         url = '/api/bitconnection/account/providers/muzo-data/search?' + new URLSearchParams({ q: query });
         credentials = 'same-origin';
         headers = browserIdentityHeaders;
+      } else if (playbackSource === 'ccustom') {
+        if (!selectedSourceBaseUrl()) throw new Error('Add your BitChord addon URL in BitAccount Center first.');
+        url = '/api/bitconnection/account/playback-settings/custom-source/search?' + new URLSearchParams({ q: query });
+        credentials = 'same-origin';
+        headers = browserIdentityHeaders;
       } else {
         const base = selectedSourceBaseUrl();
-        if (!base) throw new Error(playbackSource === 'cider'
-          ? 'Cider is not linked in BitAccount Center on this device.'
-          : 'Add your CCustom manifest URL in BitAccount Center first.');
-        if (playbackSource === 'cider' && ciderBridgeState !== 'connected') {
+        if (!base) throw new Error('Cider is not linked in BitAccount Center on this device.');
+        if (ciderBridgeState !== 'connected') {
           throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
         }
         url = base + '/search?' + new URLSearchParams({ q: query });
@@ -894,21 +915,40 @@ function PartyRoomExperience({
         });
         payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || payload.error || 'Muzo Data could not prepare this track.');
+      } else if (playbackSource === 'ccustom') {
+        if (!selectedSourceBaseUrl()) throw new Error('Add your BitChord addon URL in BitAccount Center first.');
+        const response = await fetch('/api/bitconnection/account/playback-settings/custom-source/stream?' + new URLSearchParams({ id }), {
+          credentials: 'same-origin', headers: browserIdentityHeaders, cache: 'no-store'
+        });
+        payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.error || 'The BitChord addon could not prepare this track.');
       } else {
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error('The selected source is not configured in BitAccount Center.');
-        if (playbackSource === 'ccustom' && !customSourceManifestUrl.trim()) throw new Error('Add your CCustom manifest URL in BitAccount Center.');
-        if (playbackSource === 'cider' && ciderBridgeState !== 'connected') throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
-        credentials = playbackSource === 'cider' ? 'same-origin' : 'omit';
-        const response = await fetch(base + '/stream/' + encodeURIComponent(id) + (playbackSource === 'cider' ? '?quality=high' : ''), { credentials, cache: 'no-store' });
+        if (ciderBridgeState !== 'connected') throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
+        credentials = 'same-origin';
+        const response = await fetch(base + '/stream/' + encodeURIComponent(id) + '?quality=high', { credentials, cache: 'no-store' });
         payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || payload.error || 'The selected add-on could not prepare this track.');
       }
-      const resolved = new URL(payload.url || payload.streamUrl || '', ['bitmono', 'muzodata'].includes(playbackSource) ? window.location.origin : selectedSourceBaseUrl() + '/');
+      const serverProxiedSource = ['bitmono', 'muzodata', 'ccustom'].includes(playbackSource);
+      const resolved = new URL(payload.url || payload.streamUrl || '', serverProxiedSource ? window.location.origin : selectedSourceBaseUrl() + '/');
       if (playbackSource === 'bitmono' && !resolved.pathname.startsWith('/bitmono/audio/')) throw new Error('BitMono returned an invalid audio cache URL.');
-      if (playbackSource !== 'bitmono' && resolved.protocol !== 'https:' && resolved.origin !== window.location.origin) throw new Error('The selected source returned an insecure stream URL.');
+      if (playbackSource === 'muzodata' && !resolved.pathname.startsWith('/api/bitconnection/account/providers/muzo-data/audio/')) throw new Error('Muzo Data returned an invalid audio URL.');
+      if (playbackSource === 'ccustom') {
+        const directManifest = ['hls', 'dash'].includes(String(payload.manifest || '').toLowerCase());
+        if (directManifest) {
+          if (resolved.protocol !== 'https:') throw new Error('The BitChord addon returned an insecure media manifest URL.');
+        } else if (resolved.origin !== window.location.origin
+          || !resolved.pathname.startsWith('/api/bitconnection/account/playback-settings/custom-source/audio/')) {
+          throw new Error('The BitChord addon returned an invalid proxied audio URL.');
+        }
+      }
+      if (!serverProxiedSource && resolved.protocol !== 'https:') throw new Error('The selected source returned an insecure stream URL.');
       const stream = {
-        url: playbackSource === 'bitmono' ? resolved.pathname + resolved.search : resolved.href,
+        url: ['bitmono', 'muzodata', 'ccustom'].includes(playbackSource) && resolved.origin === window.location.origin
+          ? resolved.pathname + resolved.search
+          : resolved.href,
         track: {
           trackId: id,
           title: String(track.title || track.name || '').slice(0, 180),
@@ -995,16 +1035,21 @@ function PartyRoomExperience({
         url = '/api/bitconnection/account/providers/muzo-data/search?' + new URLSearchParams({ q: query });
         credentials = 'same-origin';
         headers = browserIdentityHeaders;
+      } else if (playbackSource === 'ccustom') {
+        if (!selectedSourceBaseUrl()) throw new Error('The selected BitChord addon is not configured in BitAccount Center.');
+        url = '/api/bitconnection/account/playback-settings/custom-source/search?' + new URLSearchParams({
+          q: query,
+          title: String(item.title || item.name || ''),
+          artist: String(item.artist || item.artistName || '')
+        });
+        credentials = 'same-origin';
+        headers = browserIdentityHeaders;
       } else {
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error('The selected source is not configured in BitAccount Center.');
-        if (playbackSource === 'cider' && ciderBridgeState !== 'connected') throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
-        let sourceHost = '';
-        try { sourceHost = new URL(base).hostname.toLowerCase(); } catch { /* selected source URL is validated by the account settings */ }
-        url = sourceHost === 'bitchord.confih.tech'
-          ? '/api/bitconnection/source-search?' + new URLSearchParams({ q: query })
-          : base + '/search?' + new URLSearchParams({ q: query });
-        credentials = sourceHost === 'bitchord.confih.tech' || playbackSource === 'cider' ? 'same-origin' : 'omit';
+        if (ciderBridgeState !== 'connected') throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
+        url = base + '/search?' + new URLSearchParams({ q: query });
+        credentials = 'same-origin';
       }
       const response = await fetch(url, { credentials, headers, cache: 'no-store' });
       const payload = await response.json().catch(() => ({}));
@@ -1013,8 +1058,17 @@ function PartyRoomExperience({
       const appleMusicSongId = item.type === 'songs' || item.type === 'song'
         ? (/^[0-9]{1,20}$/.test(String(item.id || '')) ? String(item.id) : '') : '';
       const appleMusicStorefront = storefrontFromAppleUrl(item.url);
+      const recommendationArtwork = String(item.artworkURL || item.artwork || item.image || item.cover || '');
+      const recommendationDuration = Number(item.durationSeconds || item.duration || item.attributes?.durationInMillis / 1000 || 0);
       const matchedTracks = tracks.map(track => ({
         ...track,
+        title: track.title || String(item.title || item.name || ''),
+        artist: track.artist || String(item.artist || item.artistName || ''),
+        album: track.album || String(item.album || item.albumName || ''),
+        duration: Number(track.duration || track.durationSeconds || recommendationDuration),
+        durationSeconds: Number(track.durationSeconds || track.duration || recommendationDuration),
+        artworkURL: track.artworkURL || track.thumbnailUrl || recommendationArtwork,
+        thumbnailUrl: track.thumbnailUrl || track.artworkURL || recommendationArtwork,
         ...(appleMusicSongId ? { appleMusicSongId, appleMusicStorefront } : {})
       }));
       if (!options.silent) {
