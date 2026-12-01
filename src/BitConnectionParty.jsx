@@ -1048,7 +1048,11 @@ function PartyRoomExperience({
         const base = selectedSourceBaseUrl();
         if (!base) throw new Error('The selected source is not configured in BitAccount Center.');
         if (ciderBridgeState !== 'connected') throw new Error(ciderBridgeMessage || 'Cider is not connected on this device yet.');
-        url = base + '/search?' + new URLSearchParams({ q: query });
+        let sourceHost = '';
+        try { sourceHost = new URL(base).hostname.toLowerCase(); } catch { /* selected source URL was validated in BitAccount Center */ }
+        url = sourceHost === 'bitchord.confih.tech'
+          ? '/api/bitconnection/source-search?' + new URLSearchParams({ q: query })
+          : base + '/search?' + new URLSearchParams({ q: query });
         credentials = 'same-origin';
       }
       const response = await fetch(url, { credentials, headers, cache: 'no-store' });
