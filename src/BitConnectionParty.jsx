@@ -816,7 +816,7 @@ function PartyRoomExperience({
         if (parsed.pathname.endsWith('/manifest.json')) {
           parsed.pathname = parsed.pathname.slice(0, -'/manifest.json'.length) || '/';
         }
-        return parsed.origin + parsed.pathname.replace(/\\/$/, '');
+        return parsed.origin + parsed.pathname.replace(/\/$/, '');
       } catch {
         return '';
       }
