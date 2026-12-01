@@ -1755,7 +1755,7 @@ export function createBitConnectionRouter({
       });
     }
     if (manifest.bitchordAuth === true || manifest.bitchordAuth === 1
-      || String(manifest.bitchordAuth || '').trim().toLowerCase() === 'true') {
+      || ['true', '1', 'yes', 'on'].includes(String(manifest.bitchordAuth || '').trim().toLowerCase())) {
       throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
         status: 409,
         code: 'BITCHORD_AUTH_REQUIRED'
