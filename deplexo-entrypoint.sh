@@ -4,7 +4,6 @@ set -eu
 APP_UID=1001
 APP_GID=1001
 DATA_DIR="${BITCIDER_DATA_DIR:-/data/bitcider}"
-OWNERSHIP_MARKER="$DATA_DIR/.bitcider-volume-owner-1001-v1"
 
 case "$DATA_DIR" in
   /*) ;;
@@ -21,29 +20,52 @@ fi
 
 mkdir -p "$DATA_DIR"
 
-# Generated Deplexo Node images run as UID 1001, but a newly mounted /data
-# volume can be root-owned. Migrate ownership once, without chmod 777 or
-# running the application itself as root.
-if [ ! -f "$OWNERSHIP_MARKER" ]; then
-  echo "[BitCider] Aligning persistent-volume ownership for the unprivileged app user."
-  chown -R "$APP_UID:$APP_GID" "$DATA_DIR"
-  : > "$OWNERSHIP_MARKER"
-  chown "$APP_UID:$APP_GID" "$OWNERSHIP_MARKER"
-  chmod 600 "$OWNERSHIP_MARKER"
+# A mounted Deplexo volume may already be owned by UID 1001 while rejecting
+# chown(2). Test access as the real app user before attempting any migration.
+app_can_access_data() {
+  su-exec "$APP_UID:$APP_GID" sh -c '
+    directory=$1
+    [ -d "$directory" ] && [ -r "$directory" ] && [ -w "$directory" ] && [ -x "$directory" ] || exit 1
+
+    # Validate every persistent file the app may read. Interrupted atomic
+    # writes leave *.tmp files behind; they are never read by the app.
+    listing="$(mktemp)" || exit 1
+    if ! find "$directory" -type f ! -name "*.tmp" -print > "$listing"; then
+      rm -f "$listing"
+      exit 1
+    fi
+    while IFS= read -r file; do
+      [ -r "$file" ] || { rm -f "$listing"; exit 1; }
+    done < "$listing"
+    rm -f "$listing"
+
+    probe="$directory/.bitcider-write-probe.$$"
+    (umask 077; : > "$probe") && rm -f "$probe"
+  ' sh "$DATA_DIR"
+}
+
+if ! app_can_access_data; then
+  echo "[BitCider] The app user cannot fully access the persistent volume; attempting ownership repair." >&2
+  CHOWN_LOG="$(mktemp /tmp/bitcider-chown.XXXXXX)"
+  if ! chown -R "$APP_UID:$APP_GID" "$DATA_DIR" 2>"$CHOWN_LOG"; then
+    if [ -s "$CHOWN_LOG" ]; then
+      echo "[BitCider] Volume ownership repair was rejected by the host (first errors):" >&2
+      sed -n '1,3p' "$CHOWN_LOG" >&2
+    else
+      echo "[BitCider] Volume ownership repair failed." >&2
+    fi
+  fi
+  rm -f "$CHOWN_LOG"
 fi
 
-chown "$APP_UID:$APP_GID" "$DATA_DIR"
-chmod 700 "$DATA_DIR"
-
-# Fail during startup, with a clear message, instead of serving account APIs
-# that later fail every state-changing request with HTTP 500.
-if ! su-exec "$APP_UID:$APP_GID" sh -c '
-  test -r "$1" && test -w "$1" || exit 1
-  probe="$1/.bitcider-write-probe.$$"
-  (umask 077; : > "$probe") && rm -f "$probe"
-' sh "$DATA_DIR"; then
-  echo "[BitCider] Persistent volume is not writable by UID $APP_UID: $DATA_DIR" >&2
+if ! app_can_access_data; then
+  echo "[BitCider] Persistent volume is not readable and writable by UID $APP_UID: $DATA_DIR" >&2
+  echo "[BitCider] The host must mount this volume with access for UID/GID $APP_UID:$APP_GID; chown is not supported on this mount." >&2
   exit 1
 fi
+
+# Tighten directory permissions when the mounted filesystem permits it. Some
+# managed volume drivers expose ACL-based access and do not implement chmod.
+su-exec "$APP_UID:$APP_GID" chmod 700 "$DATA_DIR" 2>/dev/null || true
 
 exec su-exec "$APP_UID:$APP_GID" "$@"
