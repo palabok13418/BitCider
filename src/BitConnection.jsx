@@ -661,6 +661,7 @@ function AccountManagementWindow() {
   const [muzoDataBusy, setMuzoDataBusy] = useState(false);
   const [playbackSource, setPlaybackSource] = useState('bitmono');
   const [customSourceManifestUrl, setCustomSourceManifestUrl] = useState('');
+  const [customSourceStatus, setCustomSourceStatus] = useState(null);
   const [playbackSettingsBusy, setPlaybackSettingsBusy] = useState(false);
 
   async function loadAccount(mode = 'auto') {
@@ -748,7 +749,22 @@ function AccountManagementWindow() {
         playbackSource: payload.playbackSettings?.playbackSource || playbackSource,
         customSourceManifestUrl: payload.playbackSettings?.customSourceManifestUrl || ''
       }));
-      setNotice('Your party audio source preference has been saved.');
+      if (playbackSource === 'ccustom') {
+        try {
+          const statusResponse = await fetch('/api/bitconnection/account/playback-settings/custom-source/status', {
+            headers: identityHeaders(identityMode, account), cache: 'no-store', credentials: 'same-origin'
+          });
+          const sourceStatus = await readResponse(statusResponse, 'The addon URL was saved, but its health check failed.');
+          setCustomSourceStatus(sourceStatus);
+          setNotice(sourceStatus.message || 'Your BitChord addon is saved and ready.');
+        } catch (statusError) {
+          setCustomSourceStatus({ status: 'error', message: statusError.message || 'The addon health check failed.' });
+          setNotice('Your addon URL was saved, but its health check failed: ' + (statusError.message || 'Try again.'));
+        }
+      } else {
+        setCustomSourceStatus(null);
+        setNotice('Your party audio source preference has been saved.');
+      }
     } catch (saveError) {
       setError(saveError.message || 'Could not save your party audio source.');
     } finally {
@@ -1141,7 +1157,7 @@ function AccountManagementWindow() {
                 </label>
                 <label className={playbackSource === 'ccustom' ? 'is-selected' : ''}>
                   <input type="radio" name="party-audio-source" value="ccustom" checked={playbackSource === 'ccustom'} onChange={() => setPlaybackSource('ccustom')}/>
-                  <span><strong>CCustom</strong><small>Your custom BitChord-compatible add-on.</small></span>
+                  <span><strong>CCustom</strong><small>Use a BitChord addon URL to match Apple Music recommendations and play its streams.</small></span>
                 </label>
                 <label className={playbackSource === 'cider' ? 'is-selected' : ''}>
                   <input type="radio" name="party-audio-source" value="cider" checked={playbackSource === 'cider'} onChange={() => setPlaybackSource('cider')}/>
@@ -1154,17 +1170,24 @@ function AccountManagementWindow() {
               </fieldset>
               {playbackSource === 'ccustom' && (
                 <label className="bc-party-custom-source-field">
-                  <span>CCUSTOM MANIFEST URL</span>
+                  <span>BITCHORD ADDON URL</span>
                   <input
                     type="url"
                     value={customSourceManifestUrl}
-                    onChange={event => setCustomSourceManifestUrl(event.target.value)}
-                    placeholder="https://your-addon.example/manifest.json"
+                    onChange={event => { setCustomSourceManifestUrl(event.target.value); setCustomSourceStatus(null); }}
+                    placeholder="https://music.example.com/your-addon-link"
                     autoComplete="url"
                     spellCheck={false}
                     required
                   />
-                  <small>Use an HTTPS BitChord-compatible add-on manifest ending in /manifest.json. The add-on must permit browser CORS requests.</small>
+                  <small>Paste the addon's root link or its /manifest.json link. BitConnection discovers the manifest, uses its quality settings, and matches Apple Music recommendations by title and artist. Search and direct audio are proxied by BitConnection, so browser CORS is not required. Addons that enforce BitChord-only Android hardware verification are not compatible with this web player.</small>
+                  {customSourceStatus && (
+                    <div className={'bc-account-provider-connected' + (customSourceStatus.status === 'error' ? ' is-error' : '')}>
+                      <strong>{customSourceStatus.addon?.name || (customSourceStatus.status === 'outdated' ? 'Older BitChord addon' : 'Addon status')}</strong>
+                      <span>{customSourceStatus.message || 'No health information available.'}</span>
+                      {customSourceStatus.addon?.version && <small>Version {customSourceStatus.addon.version}</small>}
+                    </div>
+                  )}
                 </label>
               )}
               {playbackSource === 'cider' && (
