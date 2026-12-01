@@ -3426,6 +3426,237 @@ export function createBitConnectionRouter({
     }
   });
 
+  router.get('/account/playback-settings/custom-source/status', rateCustomAddon, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to BitAccount Center to test your BitChord addon.' });
+    try {
+      const { manifestUrl, baseUrl } = customAddonProfile(identity.identityId);
+      const manifest = await customAddonManifest(manifestUrl);
+      if (manifest) {
+        const resources = Array.isArray(manifest.resources) ? manifest.resources.map(String) : [];
+        res.set('Cache-Control', 'private, no-store');
+        return res.json({
+          provider: 'CCustom',
+          status: 'ready',
+          connected: true,
+          outdated: false,
+          addon: {
+            id: manifest.id,
+            name: String(manifest.name || '').slice(0, 120),
+            version: String(manifest.version || '').slice(0, 40),
+            resources
+          },
+          message: 'The BitChord addon manifest is valid and its search endpoint is available.'
+        });
+      }
+      // BitChord continues to support older addons without a manifest. Probe
+      // their standard search route rather than rejecting them solely because
+      // /manifest.json is absent.
+      const probe = await customAddonJson(customAddonRouteUrl(baseUrl, ['search'], { q: 'BitConnection addon health check' }));
+      if (!Array.isArray(customAddonRows(probe))) {
+        throw Object.assign(new Error('The addon search route did not return a BitChord-compatible tracks response.'), {
+          status: 422,
+          code: 'CUSTOM_ADDON_SEARCH_RESPONSE_INVALID'
+        });
+      }
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        provider: 'CCustom',
+        status: 'outdated',
+        connected: true,
+        outdated: true,
+        addon: { id: '', name: '', version: '', resources: ['search'] },
+        message: 'The addon has no manifest, but its BitChord search endpoint answers. It is compatible, though its capabilities cannot be verified.'
+      });
+    } catch (error) {
+      return customAddonFailure(res, error, 'BitConnection could not verify the BitChord addon.');
+    }
+  });
+
+  router.get('/account/playback-settings/custom-source/search', rateCustomAddon, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to search your BitChord addon.' });
+    const query = String(req.query.q || '').trim().replace(/\\s+/g, ' ').slice(0, 180);
+    const title = String(req.query.title || '').trim().slice(0, 180);
+    const artist = String(req.query.artist || '').trim().slice(0, 180);
+    if (!query) return res.status(400).json({ error: 'SEARCH_QUERY_REQUIRED', message: 'Enter a song or artist to search the BitChord addon.' });
+    try {
+      const { manifestUrl, baseUrl } = customAddonProfile(identity.identityId);
+      const manifest = await customAddonManifest(manifestUrl);
+      if (manifest && Array.isArray(manifest.resources)
+        && !manifest.resources.map(String).includes('search')) {
+        return res.status(422).json({
+          error: 'CUSTOM_ADDON_SEARCH_RESOURCE_MISSING',
+          message: 'This addon does not declare the required BitChord search resource.'
+        });
+      }
+      const params = {
+        ...customAddonQualityParams(manifest),
+        q: query,
+        ...(title ? { title } : {}),
+        ...(artist ? { artist } : {})
+      };
+      const payload = await customAddonJson(customAddonRouteUrl(baseUrl, ['search'], params));
+      const tracks = normalizeCustomAddonTracks(payload, identity.identityId);
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        provider: 'CCustom',
+        addon: manifest ? {
+          id: manifest.id,
+          name: String(manifest.name || '').slice(0, 120),
+          version: String(manifest.version || '').slice(0, 40)
+        } : null,
+        tracks
+      });
+    } catch (error) {
+      return customAddonFailure(res, error, 'The BitChord addon search failed.');
+    }
+  });
+
+  router.get('/account/playback-settings/custom-source/stream', rateCustomAddon, async (req, res) => {
+    const identity = identityForRequest(req, res);
+    if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in again to prepare a BitChord addon stream.' });
+    const trackId = String(req.query.id || req.query.trackId || '').trim();
+    if (!trackId || trackId.length > 180 || /[\\u0000-\\u001f\\u007f]/u.test(trackId)) {
+      return res.status(400).json({ error: 'INVALID_CUSTOM_ADDON_TRACK_ID', message: 'A valid BitChord addon track id is required.' });
+    }
+    try {
+      const { manifestUrl, baseUrl } = customAddonProfile(identity.identityId);
+      const manifest = await customAddonManifest(manifestUrl);
+      const resources = Array.isArray(manifest?.resources) ? manifest.resources.map(String) : [];
+      const remembered = customAddonTrackRows.get(identity.identityId + ':' + trackId);
+      let streamPayload = null;
+      let streamFailure = null;
+      if (!manifest || resources.includes('stream') || resources.length === 0) {
+        try {
+          streamPayload = await customAddonJson(customAddonRouteUrl(
+            baseUrl,
+            ['stream', trackId],
+            customAddonQualityParams(manifest)
+          ));
+        } catch (error) {
+          streamFailure = error;
+          if (error?.status !== 404) throw error;
+        }
+      }
+      let rawUrl = String(streamPayload?.url || streamPayload?.streamURL || streamPayload?.streamUrl || '').trim();
+      if (!rawUrl && remembered?.expiresAt > Date.now() && remembered.streamURL) {
+        rawUrl = remembered.streamURL;
+      }
+      if (!rawUrl) {
+        if (streamFailure?.status === 404 || (manifest && !resources.includes('stream'))) {
+          return res.status(404).json({
+            error: 'CUSTOM_ADDON_TRACK_NOT_FOUND',
+            message: String(streamPayload?.error || 'This addon did not return a stream URL for the selected track.')
+          });
+        }
+        return res.status(502).json({
+          error: 'CUSTOM_ADDON_STREAM_URL_MISSING',
+          message: 'The BitChord addon did not return a playable stream URL.'
+        });
+      }
+      if (streamPayload?.encrypted === true) {
+        return res.status(415).json({
+          error: 'CUSTOM_ADDON_PROTECTED_STREAM_UNSUPPORTED',
+          message: 'This addon returned an encrypted or protected rendition. BitConnection only plays unencrypted media URLs.'
+        });
+      }
+      if (!isPublicCustomAddonUrl(rawUrl)) {
+        return res.status(502).json({
+          error: 'CUSTOM_ADDON_STREAM_URL_INVALID',
+          message: 'The BitChord addon must return an absolute public HTTPS media URL.'
+        });
+      }
+      const format = String(streamPayload?.format || streamPayload?.container || remembered?.format || '').slice(0, 32);
+      const codec = String(streamPayload?.codec || '').slice(0, 32);
+      const mimeType = String(streamPayload?.mimeType || streamPayload?.contentType || '').slice(0, 100);
+      const manifestType = String(streamPayload?.manifest || 'none').toLowerCase();
+      let playbackUrl = rawUrl;
+      // Direct audio is proxied through a random, short-lived, same-origin URL.
+      // This removes third-party CORS requirements from the host's captured
+      // audio element. HLS/DASH manifests stay direct because their nested
+      // segment/key URLs need their own provider-aware transport.
+      if (!['hls', 'dash'].includes(manifestType)) {
+        const token = crypto.randomBytes(32).toString('base64url');
+        customAddonMediaLocations.set(token, {
+          url: rawUrl,
+          format,
+          mimeType,
+          expiresAt: Date.now() + CUSTOM_ADDON_MEDIA_TTL_MS
+        });
+        while (customAddonMediaLocations.size > 3000) {
+          customAddonMediaLocations.delete(customAddonMediaLocations.keys().next().value);
+        }
+        playbackUrl = '/api/bitconnection/account/playback-settings/custom-source/audio/' + token;
+      }
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({
+        provider: 'CCustom',
+        url: playbackUrl,
+        format,
+        codec,
+        container: String(streamPayload?.container || '').slice(0, 32),
+        manifest: manifestType,
+        encrypted: false,
+        sampleRate: Number(streamPayload?.sampleRate) || 0,
+        bitDepth: Number(streamPayload?.bitDepth) || 0,
+        bitrate: Number(streamPayload?.bitrate) || 0,
+        quality: String(streamPayload?.quality || streamPayload?.audioQuality || remembered?.audioQuality || '').slice(0, 100),
+        audioQuality: String(streamPayload?.audioQuality || streamPayload?.quality || remembered?.audioQuality || '').slice(0, 100),
+        mimeType
+      });
+    } catch (error) {
+      return customAddonFailure(res, error, 'The BitChord addon could not prepare this track.');
+    }
+  });
+
+  router.get('/account/playback-settings/custom-source/audio/:token', rateCustomAddonAudio, async (req, res) => {
+    const token = String(req.params.token || '');
+    if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return res.status(404).end();
+    const location = customAddonMediaLocations.get(token);
+    if (!location || location.expiresAt <= Date.now()) {
+      customAddonMediaLocations.delete(token);
+      return res.status(404).json({ error: 'CUSTOM_ADDON_MEDIA_EXPIRED', message: 'Prepare the BitChord addon track again before playing it.' });
+    }
+    if (typeof fetchImpl !== 'function') return res.status(503).json({ error: 'CUSTOM_ADDON_MEDIA_UNAVAILABLE' });
+    try {
+      const headers = { Accept: 'audio/*, application/octet-stream;q=0.9, */*;q=0.5' };
+      const range = String(req.get('range') || '').trim();
+      if (/^bytes=\\d*-\\d*(?:,\\d*-\\d*)*$/.test(range)) headers.Range = range;
+      const upstream = await fetchCustomAddonResponse(location.url, { headers, timeoutMs: 30000 });
+      if (![200, 206, 416].includes(upstream.status)) {
+        return res.status(502).json({
+          error: 'CUSTOM_ADDON_MEDIA_UPSTREAM_FAILED',
+          message: 'The BitChord addon media URL returned HTTP ' + upstream.status + '.'
+        });
+      }
+      res.status(upstream.status);
+      for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
+        const value = upstream.headers.get(name);
+        if (value) res.set(name, value);
+      }
+      if (!upstream.headers.get('content-type') && location.mimeType) res.set('Content-Type', location.mimeType);
+      if (!upstream.headers.get('content-type') && !location.mimeType) {
+        const format = location.format.toLowerCase();
+        if (format === 'flac') res.set('Content-Type', 'audio/flac');
+        else if (['mp3', 'mpeg', 'mpga'].includes(format)) res.set('Content-Type', 'audio/mpeg');
+        else if (['m4a', 'mp4', 'aac'].includes(format)) res.set('Content-Type', 'audio/mp4');
+        else if (format === 'ogg') res.set('Content-Type', 'audio/ogg');
+      }
+      res.set('Cache-Control', 'private, no-store');
+      res.set('Content-Disposition', 'inline');
+      res.set('X-Content-Type-Options', 'nosniff');
+      if (upstream.status === 416 || !upstream.body) return res.end();
+      Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
+    } catch {
+      if (!res.headersSent) return res.status(502).json({
+        error: 'CUSTOM_ADDON_MEDIA_UNAVAILABLE',
+        message: 'BitConnection could not reach the BitChord addon media URL.'
+      });
+      res.destroy();
+    }
+  });
+
   router.post('/rooms', identityCsrf, async (req, res) => {
     const identity = identityForRequest(req, res);
     if (!identity) return res.status(401).json({ error: 'BITCONNECTION_ACCOUNT_REQUIRED', message: 'A BitConnection account or explicitly selected BitCider account is required to host a room.' });
