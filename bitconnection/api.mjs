@@ -1733,6 +1733,12 @@ export function createBitConnectionRouter({
       });
       return null;
     }
+    if (response.status === 401 && /\\bBitChord\\b/i.test(response.headers.get('www-authenticate') || '')) {
+      throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
+        status: 409,
+        code: 'BITCHORD_AUTH_REQUIRED'
+      });
+    }
     const manifest = await response.json().catch(() => null);
     if (!response.ok || !manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
       throw Object.assign(new Error('The URL did not return a valid BitChord addon manifest.'), {
@@ -1746,7 +1752,8 @@ export function createBitConnectionRouter({
         code: 'CUSTOM_ADDON_MANIFEST_ID_REQUIRED'
       });
     }
-    if (manifest.bitchordAuth === true || manifest.bitchordAuth === 1 || manifest.bitchordAuth === 'true') {
+    if (manifest.bitchordAuth === true || manifest.bitchordAuth === 1
+      || String(manifest.bitchordAuth || '').trim().toLowerCase() === 'true') {
       throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
         status: 409,
         code: 'BITCHORD_AUTH_REQUIRED'
@@ -1812,6 +1819,33 @@ export function createBitConnectionRouter({
     return [];
   }
 
+  function customAddonHasRowsArray(payload, depth = 0) {
+    if (depth > 5 || !payload || typeof payload !== 'object') return false;
+    if (Array.isArray(payload)) return true;
+    for (const key of ['tracks', 'results', 'items', 'songs', 'data']) {
+      const value = payload[key];
+      if (Array.isArray(value)) return true;
+      if (value && typeof value === 'object' && customAddonHasRowsArray(value, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function customAddonIsEncrypted(value) {
+    if (value === true) return true;
+    if (value === false || value == null) return false;
+    if (typeof value === 'number') return value !== 0;
+    const text = String(value).trim().toLowerCase();
+    return Boolean(text && !['false', '0', 'none', 'clear', ''].includes(text));
+  }
+
+  function customAddonDurationSeconds(value) {
+    if (typeof value === 'string' && /^\\d+(?::[0-5]?\\d){1,2}$/.test(value.trim())) {
+      return value.trim().split(':').map(Number).reduce((total, part) => total * 60 + part, 0);
+    }
+    const number = Number(value || 0);
+    return Number.isFinite(number) && number > 0 ? (number > 1000 ? number / 1000 : number) : 0;
+  }
+
   function customAddonText(value) {
     if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
     if (Array.isArray(value)) return value.map(customAddonText).filter(Boolean).join(', ');
@@ -1834,11 +1868,9 @@ export function createBitConnectionRouter({
       const artist = customAddonText(row.artist ?? row.artistName ?? row.artists ?? row.artistNames ?? row.author);
       if (!id || id.length > 180 || !title || !artist) continue;
       const album = customAddonText(row.album ?? row.albumTitle ?? row.albumName);
-      const durationRaw = Number(row.duration ?? row.durationSeconds ?? row.durationSec ?? row.durationInSeconds
-        ?? row.durationMs ?? row.durationInMillis ?? 0);
-      const duration = Number.isFinite(durationRaw) && durationRaw > 0
-        ? (durationRaw > 1000 ? durationRaw / 1000 : durationRaw)
-        : 0;
+      const durationValue = row.durationSeconds ?? row.durationSec ?? row.durationInSeconds
+        ?? row.duration ?? row.durationMs ?? row.durationInMillis ?? 0;
+      const duration = customAddonDurationSeconds(durationValue);
       const artwork = row.artworkURL || row.artworkUrl || row.thumbnailUrl || row.albumArtworkURL
         || row.artwork || row.cover || row.image || row.album?.artwork || row.album?.cover || '';
       const artworkURL = typeof artwork === 'string' ? artwork : customAddonText(artwork?.url || artwork?.src);
@@ -3516,7 +3548,7 @@ export function createBitConnectionRouter({
       // their standard search route rather than rejecting them solely because
       // /manifest.json is absent.
       const probe = await customAddonJson(customAddonRouteUrl(baseUrl, ['search'], { q: 'BitConnection addon health check' }));
-      if (!Array.isArray(customAddonRows(probe))) {
+      if (!customAddonHasRowsArray(probe)) {
         throw Object.assign(new Error('The addon search route did not return a BitChord-compatible tracks response.'), {
           status: 422,
           code: 'CUSTOM_ADDON_SEARCH_RESPONSE_INVALID'
@@ -3547,7 +3579,7 @@ export function createBitConnectionRouter({
       const { manifestUrl, baseUrl } = customAddonProfile(identity.identityId);
       const manifest = await customAddonManifest(manifestUrl);
       if (manifest && Array.isArray(manifest.resources)
-        && !manifest.resources.map(String).includes('search')) {
+        && !manifest.resources.map(value => String(value).toLowerCase()).includes('search')) {
         return res.status(422).json({
           error: 'CUSTOM_ADDON_SEARCH_RESOURCE_MISSING',
           message: 'This addon does not declare the required BitChord search resource.'
@@ -3618,12 +3650,6 @@ export function createBitConnectionRouter({
           message: 'The BitChord addon did not return a playable stream URL.'
         });
       }
-      if (streamPayload?.encrypted === true) {
-        return res.status(415).json({
-          error: 'CUSTOM_ADDON_PROTECTED_STREAM_UNSUPPORTED',
-          message: 'This addon returned an encrypted or protected rendition. BitConnection only plays unencrypted media URLs.'
-        });
-      }
       try {
         await assertCustomAddonPublicUrl(rawUrl);
       } catch (urlError) {
@@ -3632,7 +3658,19 @@ export function createBitConnectionRouter({
       const format = String(streamPayload?.format || streamPayload?.container || remembered?.format || '').slice(0, 32);
       const codec = String(streamPayload?.codec || '').slice(0, 32);
       const mimeType = String(streamPayload?.mimeType || streamPayload?.contentType || '').slice(0, 100);
-      const manifestType = String(streamPayload?.manifest || 'none').toLowerCase();
+      const statedManifest = String(streamPayload?.manifest || streamPayload?.mediaType
+        || streamPayload?.format || '').trim().toLowerCase();
+      const manifestType = ['hls', 'm3u8', 'application/x-mpegurl', 'application/vnd.apple.mpegurl'].includes(statedManifest)
+        ? 'hls'
+        : ['dash', 'mpd', 'application/dash+xml'].includes(statedManifest)
+          ? 'dash'
+          : 'none';
+      if (customAddonIsEncrypted(streamPayload?.encrypted)) {
+        return res.status(415).json({
+          error: 'CUSTOM_ADDON_PROTECTED_STREAM_UNSUPPORTED',
+          message: 'This addon returned an encrypted or protected rendition. BitConnection only plays unencrypted media URLs.'
+        });
+      }
       let playbackUrl = rawUrl;
       // Direct audio is proxied through a random, short-lived, same-origin URL.
       // This removes third-party CORS requirements from the host's captured
