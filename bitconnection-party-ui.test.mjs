@@ -77,6 +77,11 @@ test('active-party Browser uses cover-first Apple Music shelves and a 90% rounde
   assert.doesNotMatch(source, /BITCHORD WEB AUDIO/);
   assert.doesNotMatch(source, /bc-party-quality-mark/);
   assert.ok(source.includes('/api/bitconnection/source-search'));
+  assert.ok(source.includes('/api/bitconnection/account/playback-settings/custom-source/search'));
+  assert.ok(source.includes('/api/bitconnection/account/playback-settings/custom-source/stream'));
+  assert.ok(source.includes('title: String(item.title || item.name || \'\')'));
+  assert.ok(source.includes('artist: String(item.artist || item.artistName || \'\')'));
+  assert.ok(source.includes('CCustom audio is prepared'));
   assert.ok(css.includes('transition:clip-path .78s cubic-bezier(.18,.76,.2,1) .72s'));
   assert.ok(css.includes('.bc-party-browser-release-back { top:0; left:0; right:auto; }'));
   assert.ok(css.includes('transform:none;'));
