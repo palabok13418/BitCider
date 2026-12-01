@@ -809,7 +809,7 @@ function PartyRoomExperience({
       return base.endsWith('/') ? base.slice(0, -1) : base;
     }
     if (playbackSource === 'ccustom') {
-      const raw = String(customSourceManifestUrl || '').trim().replace(/\\/+$/, '');
+      const raw = String(customSourceManifestUrl || '').trim().replace(/\/+$/, '');
       if (!raw) return '';
       try {
         const parsed = new URL(raw);
