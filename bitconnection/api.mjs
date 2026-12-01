@@ -1,6 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createIceConfiguration } from './ice.mjs';
@@ -272,24 +273,50 @@ function cleanUsername(value) {
 
 const PARTY_PLAYBACK_SOURCES = new Set(['bitmono', 'ccustom', 'cider', 'muzodata']);
 
+function isPublicCustomAddonUrl(value) {
+  let url;
+  try { url = value instanceof URL ? new URL(value.toString()) : new URL(String(value || '')); }
+  catch { return false; }
+  const host = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
+  const ipAddress = isIP(host);
+  const privateAddress = host === 'localhost' || host.endsWith('.localhost')
+    || host.endsWith('.local') || host.endsWith('.internal')
+    || host.endsWith('.home.arpa') || ipAddress > 0
+    || host.startsWith('10.') || host.startsWith('192.168.')
+    || (host.startsWith('172.') && Number(host.split('.')[1]) >= 16 && Number(host.split('.')[1]) <= 31)
+    || host === '0.0.0.0' || host.endsWith('.test');
+  return url.protocol === 'https:' && Boolean(url.hostname)
+    && !url.username && !url.password && !privateAddress;
+}
+
 function cleanCustomSourceManifestUrl(value) {
   const raw = typeof value === 'string' ? value.trim() : '';
   if (!raw) return '';
   if (raw.length > 512 || Array.from(raw).some(char => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)) return null;
   try {
     const url = new URL(raw);
-    const host = url.hostname.toLowerCase();
-    const octets = host.split('.');
-    const privateAddress = host === 'localhost' || host.endsWith('.localhost')
-      || host.endsWith('.local') || host === '127.0.0.1' || host === '::1'
-      || host.startsWith('10.') || host.startsWith('192.168.')
-      || (host.startsWith('172.') && Number(octets[1]) >= 16 && Number(octets[1]) <= 31);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
-      || privateAddress || !url.pathname.endsWith('/manifest.json')) return null;
+    if (!isPublicCustomAddonUrl(url) || url.search || url.hash) return null;
+    // BitChord accepts either the addon's root URL (including secret/path
+    // prefixes) or its explicit manifest URL. Persist one canonical manifest
+    // URL so older profiles and the existing account field stay compatible.
+    url.pathname = url.pathname.replace(/\\/+$/g, '');
+    if (!url.pathname.endsWith('/manifest.json')) {
+      url.pathname = (url.pathname || '') + '/manifest.json';
+    }
     return url.toString();
   } catch {
     return null;
   }
+}
+
+function customAddonRootUrl(manifestUrl) {
+  const url = new URL(String(manifestUrl || ''));
+  if (url.pathname.endsWith('/manifest.json')) {
+    url.pathname = url.pathname.slice(0, -'/manifest.json'.length) || '/';
+  }
+  url.search = '';
+  url.hash = '';
+  return url.toString().replace(/\\/$/, '');
 }
 function usernameKey(value) {
   return cleanUsername(value).normalize('NFKC').toLocaleLowerCase('en-US');
