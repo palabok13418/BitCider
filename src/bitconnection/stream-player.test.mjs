@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   chooseStreamEngine,
   isHlsStream,
+  isDashStream,
   validateFairPlayConfig,
   normalizeFairPlayLicenseHeaders
 } from './stream-player.mjs';
@@ -16,6 +17,12 @@ test('recognizes HLS manifest URLs regardless of query parameters', () => {
 test('recognizes HLS MIME types when a URL has no manifest extension', () => {
   assert.equal(isHlsStream('/api/playback/asset/123', 'application/vnd.apple.mpegurl'), true);
   assert.equal(isHlsStream('/api/playback/asset/123', 'audio/mpeg'), false);
+});
+
+test('recognizes DASH manifests by extension and MIME type', () => {
+  assert.equal(isDashStream('https://cdn.example.test/audio/manifest.mpd?token=short-lived'), true);
+  assert.equal(isDashStream('/api/playback/asset/123', 'application/dash+xml'), true);
+  assert.equal(isDashStream('/api/playback/asset/123', 'audio/flac'), false);
 });
 
 test('selects Shaka for provider-authorized FairPlay, HLS.js for clear HLS, and native for progressive audio', () => {
