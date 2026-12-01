@@ -284,7 +284,7 @@ function isPublicCustomAddonUrl(value) {
     || host.endsWith('.home.arpa') || ipAddress > 0
     || host.startsWith('10.') || host.startsWith('192.168.')
     || (host.startsWith('172.') && Number(host.split('.')[1]) >= 16 && Number(host.split('.')[1]) <= 31)
-    || host === '0.0.0.0' || host.endsWith('.test');
+    || host === '0.0.0.0';
   return url.protocol === 'https:' && Boolean(url.hostname)
     && !url.username && !url.password && !privateAddress;
 }
@@ -598,6 +598,8 @@ export function createBitConnectionRouter({
   const rateAppleMusic = createRateLimit(12, 60 * 1000);
   const rateMuzoData = createRateLimit(12, 60 * 1000);
   const rateMuzoAudio = createRateLimit(180, 60 * 1000);
+  const rateCustomAddon = createRateLimit(30, 60 * 1000);
+  const rateCustomAddonAudio = createRateLimit(240, 60 * 1000);
   const rateSignal = createRateLimit(180, 60 * 1000);
   const rateAutoMix = createRateLimit(12, 60 * 1000);
   const hostLocations = new Map();
