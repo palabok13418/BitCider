@@ -278,7 +278,7 @@ function isPublicCustomAddonUrl(value) {
   let url;
   try { url = value instanceof URL ? new URL(value.toString()) : new URL(String(value || '')); }
   catch { return false; }
-  const host = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   const ipAddress = isIP(host);
   const privateAddress = host === 'localhost' || host.endsWith('.localhost')
     || host.endsWith('.local') || host.endsWith('.internal')
@@ -292,7 +292,7 @@ function isPublicCustomAddonUrl(value) {
 }
 
 function isPublicCustomAddonAddress(address) {
-  const value = String(address || '').toLowerCase().replace(/^\\[|\\]$/g, '');
+  const value = String(address || '').toLowerCase().replace(/^\[|\]$/g, '');
   const family = isIP(value);
   if (family === 4) {
     const octets = value.split('.').map(Number);
@@ -333,7 +333,7 @@ function cleanCustomSourceManifestUrl(value) {
     // BitChord accepts either the addon's root URL (including secret/path
     // prefixes) or its explicit manifest URL. Persist one canonical manifest
     // URL so older profiles and the existing account field stay compatible.
-    url.pathname = url.pathname.replace(/\\/+$/g, '');
+    url.pathname = url.pathname.replace(/\/+$/g, '');
     if (!url.pathname.endsWith('/manifest.json')) {
       url.pathname = (url.pathname || '') + '/manifest.json';
     }
@@ -350,7 +350,7 @@ function customAddonRootUrl(manifestUrl) {
   }
   url.search = '';
   url.hash = '';
-  return url.toString().replace(/\\/$/, '');
+  return url.toString().replace(/\/$/, '');
 }
 function usernameKey(value) {
   return cleanUsername(value).normalize('NFKC').toLocaleLowerCase('en-US');
@@ -1606,7 +1606,7 @@ export function createBitConnectionRouter({
   }
 
   function customAddonRouteUrl(baseUrl, segments = [], params = {}) {
-    const base = String(baseUrl || '').replace(/\\/+$/, '');
+    const base = String(baseUrl || '').replace(/\/+$/, '');
     const url = new URL(base + (segments.length ? '/' + segments.map(value => encodeURIComponent(String(value))).join('/') : ''));
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && String(value) !== '') {
@@ -1667,7 +1667,7 @@ export function createBitConnectionRouter({
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (![301, 302, 303, 307, 308].includes(response.status)) {
-        if (response.status === 401 && /\\bBitChord\\b/i.test(response.headers.get('www-authenticate') || '')) {
+        if (response.status === 401 && /\bBitChord\b/i.test(response.headers.get('www-authenticate') || '')) {
           throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
             status: 409,
             code: 'BITCHORD_AUTH_REQUIRED'
@@ -1919,7 +1919,7 @@ export function createBitConnectionRouter({
       return value > 24 * 60 * 60 ? value / 1000 : value;
     }
     const raw = String(value || '').trim();
-    if (/^\\d+(?::[0-5]?\\d){1,2}$/.test(raw)) {
+    if (/^\d+(?::[0-5]?\d){1,2}$/.test(raw)) {
       const parts = raw.split(':').map(Number);
       return parts.reduce((total, part) => total * 60 + part, 0);
     }
@@ -3539,7 +3539,7 @@ export function createBitConnectionRouter({
   router.get('/account/playback-settings/custom-source/search', rateCustomAddon, async (req, res) => {
     const identity = identityForRequest(req, res);
     if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in to search your BitChord addon.' });
-    const query = String(req.query.q || '').trim().replace(/\\s+/g, ' ').slice(0, 180);
+    const query = String(req.query.q || '').trim().replace(/\s+/g, ' ').slice(0, 180);
     const title = String(req.query.title || '').trim().slice(0, 180);
     const artist = String(req.query.artist || '').trim().slice(0, 180);
     if (!query) return res.status(400).json({ error: 'SEARCH_QUERY_REQUIRED', message: 'Enter a song or artist to search the BitChord addon.' });
@@ -3580,7 +3580,7 @@ export function createBitConnectionRouter({
     const identity = identityForRequest(req, res);
     if (!identity) return res.status(401).json({ error: 'SIGN_IN_REQUIRED', message: 'Sign in again to prepare a BitChord addon stream.' });
     const trackId = String(req.query.id || req.query.trackId || '').trim();
-    if (!trackId || trackId.length > 180 || /[\\u0000-\\u001f\\u007f]/u.test(trackId)) {
+    if (!trackId || trackId.length > 180 || /[\u0000-\u001f\u007f]/u.test(trackId)) {
       return res.status(400).json({ error: 'INVALID_CUSTOM_ADDON_TRACK_ID', message: 'A valid BitChord addon track id is required.' });
     }
     try {
@@ -3684,7 +3684,7 @@ export function createBitConnectionRouter({
     try {
       const headers = { Accept: 'audio/*, application/octet-stream;q=0.9, */*;q=0.5' };
       const range = String(req.get('range') || '').trim();
-      if (/^bytes=\\d*-\\d*(?:,\\d*-\\d*)*$/.test(range)) headers.Range = range;
+      if (/^bytes=\d*-\d*(?:,\d*-\d*)*$/.test(range)) headers.Range = range;
       const upstream = await fetchCustomAddonResponse(location.url, { headers, timeoutMs: 30000 });
       if (![200, 206, 416].includes(upstream.status)) {
         return res.status(502).json({
