@@ -1547,6 +1547,277 @@ export function createBitConnectionRouter({
   const muzoAudioLocations = new Map();
   const muzoAudioCacheTtlMs = 15 * 60 * 1000;
 
+  // Custom BitChord addons are described by a public manifest and expose
+  // GET /search and GET /stream/{id}. The browser never talks to the addon
+  // directly: Deplexo handles JSON requests so CORS is not an installation
+  // requirement, then proxies short-lived direct-media URLs for WebRTC capture.
+  const customAddonManifestCache = new Map();
+  const customAddonTrackRows = new Map();
+  const customAddonMediaLocations = new Map();
+  const CUSTOM_ADDON_MANIFEST_TTL_MS = 10 * 60 * 1000;
+  const CUSTOM_ADDON_TRACK_TTL_MS = 10 * 60 * 1000;
+  const CUSTOM_ADDON_MEDIA_TTL_MS = 25 * 60 * 1000;
+
+  function customAddonProfile(identityId) {
+    const profile = profileFor(store.read(), identityId);
+    const manifestUrl = cleanCustomSourceManifestUrl(profile?.customSourceManifestUrl);
+    if (!manifestUrl) {
+      throw Object.assign(new Error('Add your BitChord addon root URL or manifest URL in BitAccount Center first.'), {
+        status: 409,
+        code: 'CUSTOM_ADDON_URL_REQUIRED'
+      });
+    }
+    return { manifestUrl, baseUrl: customAddonRootUrl(manifestUrl) };
+  }
+
+  function customAddonRouteUrl(baseUrl, segments = [], params = {}) {
+    const base = String(baseUrl || '').replace(/\\/+$/, '');
+    const url = new URL(base + (segments.length ? '/' + segments.map(value => encodeURIComponent(String(value))).join('/') : ''));
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && String(value) !== '') {
+        url.searchParams.set(key, String(value));
+      }
+    }
+    return url.toString();
+  }
+
+  async function fetchCustomAddonResponse(rawUrl, { headers = {}, timeoutMs = 12000 } = {}) {
+    if (typeof fetchImpl !== 'function') {
+      throw Object.assign(new Error('Custom BitChord addon requests are unavailable on this backend.'), {
+        status: 503,
+        code: 'CUSTOM_ADDON_FETCH_UNAVAILABLE'
+      });
+    }
+    let currentUrl = String(rawUrl || '');
+    for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
+      if (!isPublicCustomAddonUrl(currentUrl)) {
+        throw Object.assign(new Error('The BitChord addon returned a URL that is not a public HTTPS address.'), {
+          status: 400,
+          code: 'CUSTOM_ADDON_URL_REJECTED'
+        });
+      }
+      const response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json', ...headers },
+        cache: 'no-store',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (![301, 302, 303, 307, 308].includes(response.status)) {
+        if (response.status === 401 && /\\bBitChord\\b/i.test(response.headers.get('www-authenticate') || '')) {
+          throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
+            status: 409,
+            code: 'BITCHORD_AUTH_REQUIRED'
+          });
+        }
+        return response;
+      }
+      const location = response.headers.get('location') || '';
+      if (!location || redirectCount === 3) {
+        throw Object.assign(new Error('The BitChord addon redirected too many times or omitted its redirect target.'), {
+          status: 502,
+          code: 'CUSTOM_ADDON_REDIRECT_FAILED'
+        });
+      }
+      const redirected = new URL(location, currentUrl);
+      if (!isPublicCustomAddonUrl(redirected)) {
+        throw Object.assign(new Error('The BitChord addon redirected to an unsafe or non-HTTPS address.'), {
+          status: 502,
+          code: 'CUSTOM_ADDON_REDIRECT_REJECTED'
+        });
+      }
+      currentUrl = redirected.toString();
+    }
+    throw Object.assign(new Error('The BitChord addon redirect could not be completed.'), {
+      status: 502,
+      code: 'CUSTOM_ADDON_REDIRECT_FAILED'
+    });
+  }
+
+  async function customAddonJson(rawUrl, options = {}) {
+    const response = await fetchCustomAddonResponse(rawUrl, options);
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      const message = typeof payload?.message === 'string'
+        ? payload.message
+        : typeof payload?.error === 'string'
+          ? payload.error
+          : 'The BitChord addon returned HTTP ' + response.status + '.';
+      throw Object.assign(new Error(message), {
+        status: response.status === 404 ? 404 : response.status === 401 ? 409 : 502,
+        code: response.status === 404 ? 'CUSTOM_ADDON_ENDPOINT_NOT_FOUND'
+          : response.status === 401 ? 'CUSTOM_ADDON_AUTH_REJECTED'
+            : 'CUSTOM_ADDON_UPSTREAM_FAILED'
+      });
+    }
+    if (!payload || typeof payload !== 'object') {
+      throw Object.assign(new Error('The BitChord addon returned invalid JSON.'), {
+        status: 502,
+        code: 'CUSTOM_ADDON_INVALID_JSON'
+      });
+    }
+    return payload;
+  }
+
+  async function customAddonManifest(manifestUrl) {
+    const cached = customAddonManifestCache.get(manifestUrl);
+    if (cached && cached.expiresAt > Date.now()) return cached.manifest;
+    const response = await fetchCustomAddonResponse(manifestUrl);
+    if (response.status === 404) {
+      customAddonManifestCache.set(manifestUrl, {
+        manifest: null,
+        expiresAt: Date.now() + 60 * 1000
+      });
+      return null;
+    }
+    const manifest = await response.json().catch(() => null);
+    if (!response.ok || !manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+      throw Object.assign(new Error('The URL did not return a valid BitChord addon manifest.'), {
+        status: 502,
+        code: 'CUSTOM_ADDON_MANIFEST_INVALID'
+      });
+    }
+    if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
+      throw Object.assign(new Error('The BitChord addon manifest is missing its required stable id.'), {
+        status: 422,
+        code: 'CUSTOM_ADDON_MANIFEST_ID_REQUIRED'
+      });
+    }
+    if (manifest.bitchordAuth === true || manifest.bitchordAuth === 1 || manifest.bitchordAuth === 'true') {
+      throw Object.assign(new Error('This addon requires BitChord’s official Android hardware verification. BitConnection’s web player cannot authenticate as the official BitChord app.'), {
+        status: 409,
+        code: 'BITCHORD_AUTH_REQUIRED'
+      });
+    }
+    const resources = Array.isArray(manifest.resources)
+      ? manifest.resources.map(value => String(value).toLowerCase())
+      : [];
+    if (resources.length && !resources.includes('search')) {
+      throw Object.assign(new Error('This BitChord addon does not declare the required search resource.'), {
+        status: 422,
+        code: 'CUSTOM_ADDON_SEARCH_RESOURCE_MISSING'
+      });
+    }
+    customAddonManifestCache.set(manifestUrl, {
+      manifest,
+      expiresAt: Date.now() + CUSTOM_ADDON_MANIFEST_TTL_MS
+    });
+    if (customAddonManifestCache.size > 500) {
+      const oldest = customAddonManifestCache.keys().next().value;
+      customAddonManifestCache.delete(oldest);
+    }
+    return manifest;
+  }
+
+  function customAddonQualityParams(manifest) {
+    const params = {};
+    const settings = Array.isArray(manifest?.settings) ? manifest.settings : [];
+    for (const setting of settings) {
+      const key = typeof setting?.key === 'string' ? setting.key.trim() : '';
+      if (!key) continue;
+      const defaultValue = setting.default ?? setting.defaultValue;
+      if (['string', 'number', 'boolean'].includes(typeof defaultValue)) {
+        params[key] = String(defaultValue);
+      }
+    }
+    const quality = settings.find(setting => String(setting?.key || '').toLowerCase() === 'quality');
+    const options = Array.isArray(quality?.options) ? quality.options : [];
+    const first = options[0];
+    const firstValue = first && typeof first === 'object' ? first.value : first;
+    if (firstValue !== undefined && firstValue !== null && String(firstValue) !== '') {
+      // BitChord uses the first listed quality option when no listener pick
+      // exists; it does not trust the manifest's "default" over option order.
+      params.quality = String(firstValue);
+    } else if (!params.quality) {
+      params.quality = 'LOSSLESS';
+    }
+    return params;
+  }
+
+  function customAddonRows(payload, depth = 0) {
+    if (depth > 5 || payload == null) return [];
+    if (Array.isArray(payload)) return payload;
+    if (typeof payload !== 'object') return [];
+    for (const key of ['tracks', 'results', 'items', 'songs', 'data']) {
+      const value = payload[key];
+      if (Array.isArray(value)) return value;
+      if (value && typeof value === 'object') {
+        const nested = customAddonRows(value, depth + 1);
+        if (nested.length) return nested;
+      }
+    }
+    return [];
+  }
+
+  function customAddonText(value) {
+    if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
+    if (Array.isArray(value)) return value.map(customAddonText).filter(Boolean).join(', ');
+    if (value && typeof value === 'object') {
+      for (const key of ['name', 'title', 'displayName', 'artistName']) {
+        const candidate = customAddonText(value[key]);
+        if (candidate) return candidate;
+      }
+    }
+    return '';
+  }
+
+  function normalizeCustomAddonTracks(payload, identityId) {
+    const rows = customAddonRows(payload).slice(0, 60);
+    const tracks = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const id = String(row.id ?? row.trackId ?? row.track_id ?? '').trim();
+      const title = customAddonText(row.title ?? row.name ?? row.trackTitle);
+      const artist = customAddonText(row.artist ?? row.artistName ?? row.artists ?? row.artistNames ?? row.author);
+      if (!id || id.length > 180 || !title || !artist) continue;
+      const album = customAddonText(row.album ?? row.albumTitle ?? row.albumName);
+      const durationRaw = Number(row.duration ?? row.durationSeconds ?? row.durationSec ?? row.durationInSeconds
+        ?? row.durationMs ?? row.durationInMillis ?? 0);
+      const duration = Number.isFinite(durationRaw) && durationRaw > 0
+        ? (durationRaw > 1000 ? durationRaw / 1000 : durationRaw)
+        : 0;
+      const artwork = row.artworkURL || row.artworkUrl || row.thumbnailUrl || row.albumArtworkURL
+        || row.artwork || row.cover || row.image || row.album?.artwork || row.album?.cover || '';
+      const artworkURL = typeof artwork === 'string' ? artwork : customAddonText(artwork?.url || artwork?.src);
+      const streamURL = String(row.streamURL || row.streamUrl || '').trim();
+      const audioQuality = customAddonText(row.audioQuality || row.quality);
+      const format = customAddonText(row.format || row.codec || row.container);
+      customAddonTrackRows.set(identityId + ':' + id, {
+        streamURL,
+        format,
+        audioQuality,
+        expiresAt: Date.now() + CUSTOM_ADDON_TRACK_TTL_MS
+      });
+      tracks.push({
+        id, title, artist, album,
+        duration,
+        durationSeconds: duration,
+        artworkURL,
+        thumbnailUrl: artworkURL,
+        format,
+        audioQuality,
+        quality: audioQuality,
+        codec: customAddonText(row.codec),
+        mimeType: customAddonText(row.mimeType || row.contentType),
+        isrc: customAddonText(row.isrc)
+      });
+    }
+    while (customAddonTrackRows.size > 2000) {
+      customAddonTrackRows.delete(customAddonTrackRows.keys().next().value);
+    }
+    return tracks;
+  }
+
+  function customAddonFailure(res, error, fallback = 'The BitChord addon could not complete that request.') {
+    const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
+      ? error.status
+      : 502;
+    return res.status(status).json({
+      error: String(error?.code || 'CUSTOM_ADDON_UNAVAILABLE'),
+      message: String(error?.message || fallback).slice(0, 320)
+    });
+  }
+
   function findMuzoRows(payload, depth = 0) {
     if (depth > 5 || payload == null) return [];
     if (Array.isArray(payload)) return payload;
