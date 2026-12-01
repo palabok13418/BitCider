@@ -12,7 +12,7 @@ import {
   BITCONNECTION_API_VERSION
 } from './api.mjs';
 
-async function harness(t, { ciderAccount = false, maxPartySize = 4, iceConfig = {}, giphyApiKey = '', fetchImpl = globalThis.fetch, appleMusicWebPlayerToken = '', appleMusicPlaybackDeveloperToken = '', providerCredentialEncryptionConfigured = false } = {}) {
+async function harness(t, { ciderAccount = false, maxPartySize = 4, iceConfig = {}, giphyApiKey = '', fetchImpl = globalThis.fetch, resolveCustomAddonHost, appleMusicWebPlayerToken = '', appleMusicPlaybackDeveloperToken = '', providerCredentialEncryptionConfigured = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bitconnection-test-'));
   const dataFile = path.join(directory, 'bitconnection.json');
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -24,6 +24,7 @@ async function harness(t, { ciderAccount = false, maxPartySize = 4, iceConfig = 
     iceConfig,
     giphyApiKey,
     fetchImpl,
+    ...(resolveCustomAddonHost ? { resolveCustomAddonHost } : {}),
     appleMusicWebPlayerToken,
     appleMusicPlaybackDeveloperToken,
     encryptProviderCredential: value => ({ value: Buffer.from(value).toString('base64url'), iv: 'test-iv', tag: 'test-tag' }),
@@ -73,7 +74,7 @@ test('health identifies Deplexo and independent BitConnection auth without Cider
   assert.equal(payload.capabilities.ciderAddonCreation, 'never');
   assert.equal(payload.capabilities.partyChat, 'text-images-and-giphy-gifs-enabled');
   assert.equal(payload.capabilities.memberModeration, 'kick-ban-and-host-promotion-enabled');
-  assert.equal(payload.capabilities.playbackSourceBridge, 'bitmono-ccustom-cider-in-page-audio-element-over-webrtc');
+  assert.equal(payload.capabilities.playbackSourceBridge, 'bitmono-ccustom-cider-muzo-data-in-page-audio-element-over-webrtc');
   assert.deepEqual(payload.capabilities.playbackSourceOptions, ['bitmono', 'ccustom', 'cider', 'muzodata']);
   assert.equal(payload.capabilities.appleMusicRecommendations, 'automatic-web-player-bearer-plus-subscriber-token-private-endpoint-experimental');
   assert.equal(payload.capabilities.bitMonoPlayback, 'in-page-audio-element-published-over-webrtc');
@@ -2029,4 +2030,218 @@ test('BitAccount playback source settings persist and are inherited by CCustom a
     assert.equal(playbackPayload.playbackState.source, source);
     assert.equal(playbackPayload.playbackState.track.source, source);
   }
+});
+
+test('CCustom accepts a BitChord addon root URL and proxies manifest, search and range-capable audio', async t => {
+  const calls = [];
+  const addonOrigin = 'https://addon.example.test';
+  const cdnUrl = 'https://cdn.example.test/audio/track.flac';
+  const resolver = async hostname => {
+    assert.ok(['addon.example.test', 'cdn.example.test'].includes(hostname));
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const parsed = new URL(target);
+    const method = options.method || 'GET';
+    const headers = new Headers(options.headers || {});
+    calls.push({ url: target, method, headers });
+
+    if (target === addonOrigin + '/private/path/manifest.json') {
+      return new Response(JSON.stringify({
+        id: 'example.addon',
+        name: 'Example BitChord Addon',
+        version: '1.4.2',
+        resources: ['search', 'stream'],
+        settings: [{
+          key: 'quality',
+          type: 'select',
+          default: 'high',
+          options: [
+            { label: 'Lossless', value: 'max' },
+            { label: 'High', value: 'high' }
+          ]
+        }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.origin === addonOrigin && parsed.pathname === '/private/path/search') {
+      assert.equal(parsed.searchParams.get('q'), 'Mayonaka no Door Stay with Me');
+      assert.equal(parsed.searchParams.get('title'), 'Mayonaka no Door');
+      assert.equal(parsed.searchParams.get('artist'), 'Miki Matsubara');
+      assert.equal(parsed.searchParams.get('quality'), 'max');
+      return new Response(JSON.stringify({
+        tracks: [{
+          id: 'track_1',
+          title: 'Mayonaka no Door',
+          artist: 'Miki Matsubara',
+          album: 'Pocket Park',
+          duration: 292,
+          artworkURL: 'https://cdn.example.test/artwork.jpg',
+          format: 'flac',
+          audioQuality: 'LOSSLESS',
+          streamURL: cdnUrl
+        }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.origin === addonOrigin && parsed.pathname === '/private/path/stream/track_1') {
+      assert.equal(parsed.searchParams.get('quality'), 'max');
+      return new Response(JSON.stringify({
+        url: cdnUrl,
+        format: 'flac',
+        codec: 'flac',
+        manifest: 'none',
+        encrypted: false,
+        audioQuality: 'LOSSLESS',
+        mimeType: 'audio/flac'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (target === cdnUrl) {
+      assert.equal(headers.get('range'), 'bytes=0-3');
+      return new Response(Buffer.from('fLaC'), {
+        status: 206,
+        headers: {
+          'content-type': 'audio/flac',
+          'content-length': '4',
+          'content-range': 'bytes 0-3/100',
+          'accept-ranges': 'bytes'
+        }
+      });
+    }
+    throw new Error('Unexpected custom addon request: ' + target);
+  };
+
+  const client = await harness(t, { fetchImpl, resolveCustomAddonHost: resolver });
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'Custom Addon Host', password: 'custom-addon-host-password' })
+  });
+  assert.equal(registered.status, 201);
+
+  const saved = await client.request('/account/playback-settings', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({
+      playbackSource: 'ccustom',
+      customSourceManifestUrl: addonOrigin + '/private/path'
+    })
+  });
+  const savedPayload = await saved.json();
+  assert.equal(saved.status, 200, JSON.stringify(savedPayload));
+  assert.equal(
+    savedPayload.playbackSettings.customSourceManifestUrl,
+    addonOrigin + '/private/path/manifest.json'
+  );
+
+  const status = await client.request('/account/playback-settings/custom-source/status', {
+    headers: csrf.headers
+  });
+  const statusPayload = await status.json();
+  assert.equal(status.status, 200, JSON.stringify(statusPayload));
+  assert.equal(statusPayload.status, 'ready');
+  assert.equal(statusPayload.addon.name, 'Example BitChord Addon');
+
+  const search = await client.request(
+    '/account/playback-settings/custom-source/search?' + new URLSearchParams({
+      q: 'Mayonaka no Door Stay with Me',
+      title: 'Mayonaka no Door',
+      artist: 'Miki Matsubara'
+    }),
+    { headers: csrf.headers }
+  );
+  const searchPayload = await search.json();
+  assert.equal(search.status, 200, JSON.stringify(searchPayload));
+  assert.equal(searchPayload.provider, 'CCustom');
+  assert.equal(searchPayload.tracks.length, 1);
+  assert.equal(searchPayload.tracks[0].id, 'track_1');
+  assert.equal(searchPayload.tracks[0].durationSeconds, 292);
+
+  const stream = await client.request('/account/playback-settings/custom-source/stream?id=track_1', {
+    headers: csrf.headers
+  });
+  const streamPayload = await stream.json();
+  assert.equal(stream.status, 200, JSON.stringify(streamPayload));
+  assert.equal(streamPayload.provider, 'CCustom');
+  assert.equal(streamPayload.format, 'flac');
+  assert.equal(streamPayload.mimeType, 'audio/flac');
+  assert.match(streamPayload.url, /^\\/api\\/bitconnection\\/account\\/playback-settings\\/custom-source\\/audio\\/[A-Za-z0-9_-]{40,60}$/);
+
+  const audio = await client.request(streamPayload.url, {
+    headers: { Cookie: csrf.cookie, Range: 'bytes=0-3' }
+  });
+  assert.equal(audio.status, 206);
+  assert.equal(audio.headers.get('content-type'), 'audio/flac');
+  assert.equal(audio.headers.get('content-range'), 'bytes 0-3/100');
+  assert.equal(await audio.text(), 'fLaC');
+
+  assert.ok(calls.some(call => call.url === addonOrigin + '/private/path/manifest.json'));
+  assert.ok(calls.some(call => new URL(call.url).pathname === '/private/path/search'));
+  assert.ok(calls.some(call => new URL(call.url).pathname === '/private/path/stream/track_1'));
+});
+
+test('CCustom rejects addons requiring BitChord hardware verification', async t => {
+  const calls = [];
+  const client = await harness(t, {
+    resolveCustomAddonHost: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchImpl: async url => {
+      calls.push(String(url));
+      return new Response(JSON.stringify({
+        id: 'protected.addon',
+        name: 'Protected Addon',
+        version: '1.0',
+        resources: ['search', 'stream'],
+        bitchordAuth: true
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'Protected Addon User', password: 'protected-addon-password' })
+  });
+  assert.equal(registered.status, 201);
+  const saved = await client.request('/account/playback-settings', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({ playbackSource: 'ccustom', customSourceManifestUrl: 'https://addon.example.test/protected' })
+  });
+  assert.equal(saved.status, 200);
+  const search = await client.request('/account/playback-settings/custom-source/search?q=Protected', {
+    headers: csrf.headers
+  });
+  const payload = await search.json();
+  assert.equal(search.status, 409);
+  assert.equal(payload.error, 'BITCHORD_AUTH_REQUIRED');
+  assert.match(payload.message, /official Android hardware verification/);
+  assert.equal(calls.length, 1, 'protected addons are rejected before their search endpoint is contacted');
+});
+
+test('CCustom rejects a hostname that resolves to a private network address', async t => {
+  const client = await harness(t, {
+    resolveCustomAddonHost: async () => [{ address: '10.0.0.5', family: 4 }],
+    fetchImpl: async () => {
+      throw new Error('The addon fetch must not be attempted for a private address.');
+    }
+  });
+  const csrf = await csrfContext(client);
+  const registered = await client.request('/auth/register', {
+    method: 'POST',
+    headers: csrf.headers,
+    body: JSON.stringify({ username: 'Private Addon User', password: 'private-addon-password' })
+  });
+  assert.equal(registered.status, 201);
+  const saved = await client.request('/account/playback-settings', {
+    method: 'PUT',
+    headers: csrf.headers,
+    body: JSON.stringify({ playbackSource: 'ccustom', customSourceManifestUrl: 'https://addon.example.test/private' })
+  });
+  assert.equal(saved.status, 200);
+  const status = await client.request('/account/playback-settings/custom-source/status', {
+    headers: csrf.headers
+  });
+  const payload = await status.json();
+  assert.equal(status.status, 400);
+  assert.equal(payload.error, 'CUSTOM_ADDON_PRIVATE_ADDRESS_REJECTED');
 });
