@@ -1180,7 +1180,7 @@ function AccountManagementWindow() {
                     spellCheck={false}
                     required
                   />
-                  <small>Paste the addon's root link or its /manifest.json link. BitConnection discovers the manifest, uses its quality settings, and matches Apple Music recommendations by title and artist. Search and direct audio are proxied by BitConnection, so browser CORS is not required. Addons that enforce BitChord-only Android hardware verification are not compatible with this web player.</small>
+                  <small>Paste the addon's root link or its manifest JSON URL. BitConnection discovers the manifest, uses its quality settings, and matches Apple Music recommendations by title and artist. Search and direct audio are proxied by BitConnection, so browser CORS is not required. Addons that enforce BitChord-only Android hardware verification are not compatible with this web player.</small>
                   {customSourceStatus && (
                     <div className={'bc-account-provider-connected' + (customSourceStatus.status === 'error' ? ' is-error' : '')}>
                       <strong>{customSourceStatus.addon?.name || (customSourceStatus.status === 'outdated' ? 'Older BitChord addon' : 'Addon status')}</strong>
