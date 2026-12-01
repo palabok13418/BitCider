@@ -22,20 +22,21 @@ const TITLE_NOISE_SUFFIXES = [
 export function normalizeMusicMatchText(value) {
   return String(value || '')
     .normalize('NFKD')
-    .replace(/\\p{M}+/gu, '')
+    .replace(/\p{M}+/gu, '')
     .toLocaleLowerCase('en-US')
     .replace(/&/g, ' and ')
-    .replace(/[^\\p{L}\\p{N}]+/gu, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
-    .replace(/\\s+/g, ' ');
+    .replace(/\s+/g, ' ');
 }
 
 function titleIdentity(value) {
   const versions = [];
   let title = String(value || '')
-    .replace(/\\b(?:feat\\.?|featuring|ft\\.?)\\s+.*$/i, '');
+    .replace(/\b(?:feat\.?|featuring|ft\.?)\s+.*$/i, '');
 
-  title = title.replace(/[([{]([^\\])*)[)\\]}]/g, (whole, content) => {
+  title = title.replace(/\(([^)]*)\)|\[([^\]]*)\]|\{([^}]*)\}/g, (whole, round, square, curly) => {
+    const content = round ?? square ?? curly ?? '';
     const words = normalizeMusicMatchText(content).split(' ').filter(Boolean);
     const markers = words.filter(word => VERSION_MARKERS.has(word));
     if (markers.length) versions.push(...markers);
@@ -62,7 +63,7 @@ function titleIdentity(value) {
 
 function artistParts(value) {
   return String(value || '')
-    .split(/\\s*(?:,|&|\\band\\b|\\bfeat(?:uring)?\\.?\\b|\\bft\\.?\\b|\\bwith\\b|\\bx\\b|\\bvs\\.?\\b|、|，)\\s*/i)
+    .split(/\s*(?:,|&|\band\b|\bfeat(?:uring)?\.?|\bft\.?|\bwith\b|\bx\b|\bvs\.?\b|、|，)\s*/i)
     .map(normalizeMusicMatchText)
     .filter(Boolean);
 }
@@ -79,7 +80,7 @@ function sharesRecommendationArtist(wanted, actual) {
 function secondsValue(value) {
   const number = Number(value || 0);
   if (!Number.isFinite(number) || number <= 0) return 0;
-  return number > 1000 ? number / 1000 : number;
+  return number > 10000 ? number / 1000 : number;
 }
 
 function recommendationDuration(item) {
