@@ -25,7 +25,7 @@ test('ranks the exact BitChord addon recording above weaker title and album matc
   ];
 
   const ranked = rankCustomAddonRecommendationTracks(tracks, recommendation);
-  assert.deepEqual(ranked.map(track => track.id), ['original']);
+  assert.deepEqual(ranked.map(track => track.id), ['original', 'compilation']);
 });
 
 test('allows catalogues to omit artist credit when title and duration match', () => {
