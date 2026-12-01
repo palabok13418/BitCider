@@ -2,6 +2,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { isIP } from 'node:net';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createIceConfiguration } from './ice.mjs';
@@ -286,7 +287,40 @@ function isPublicCustomAddonUrl(value) {
     || (host.startsWith('172.') && Number(host.split('.')[1]) >= 16 && Number(host.split('.')[1]) <= 31)
     || host === '0.0.0.0';
   return url.protocol === 'https:' && Boolean(url.hostname)
+    && (!url.port || url.port === '443')
     && !url.username && !url.password && !privateAddress;
+}
+
+function isPublicCustomAddonAddress(address) {
+  const value = String(address || '').toLowerCase().replace(/^\\[|\\]$/g, '');
+  const family = isIP(value);
+  if (family === 4) {
+    const octets = value.split('.').map(Number);
+    if (octets.length !== 4 || octets.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+    const [a, b, c] = octets;
+    return !(a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && (b === 0 || b === 168))
+      || (a === 192 && b === 0 && c === 2)
+      || (a === 198 && (b === 18 || b === 19 || b === 51))
+      || (a === 203 && b === 0 && c === 113));
+  }
+  if (family === 6) {
+    if (value.startsWith('::ffff:')) {
+      const mapped = value.slice('::ffff:'.length);
+      if (isIP(mapped) === 4) return isPublicCustomAddonAddress(mapped);
+    }
+    // Only globally routable 2000::/3 addresses are allowed. Also exclude
+    // documentation, benchmarking, and ORCHID ranges from that global block.
+    if (!/^[23]/.test(value)) return false;
+    return !(value.startsWith('2001:db8:')
+      || value.startsWith('2001:10:')
+      || value.startsWith('2001:20:')
+      || value.startsWith('2001:2:'));
+  }
+  return false;
 }
 
 function cleanCustomSourceManifestUrl(value) {
@@ -530,6 +564,7 @@ export function createBitConnectionRouter({
   iceConfig = {},
   giphyApiKey = process.env.BITCONNECTION_GIPHY_API_KEY || '',
   fetchImpl = globalThis.fetch,
+  resolveCustomAddonHost = hostname => dnsLookup(hostname, { all: true, verbatim: true }),
   appleMusicWebPlayerToken = process.env.APPLE_MUSIC_WEB_PLAYER_TOKEN || '',
   appleMusicPlaybackDeveloperToken = process.env.APPLE_MUSICKIT_DEVELOPER_TOKEN || '',
   encryptProviderCredential = null,
@@ -1581,6 +1616,39 @@ export function createBitConnectionRouter({
     return url.toString();
   }
 
+  async function assertCustomAddonPublicUrl(rawUrl) {
+    let url;
+    try { url = new URL(String(rawUrl || '')); }
+    catch {
+      throw Object.assign(new Error('The BitChord addon returned an invalid URL.'), {
+        status: 400,
+        code: 'CUSTOM_ADDON_URL_REJECTED'
+      });
+    }
+    if (!isPublicCustomAddonUrl(url)) {
+      throw Object.assign(new Error('Only public HTTPS BitChord addon URLs on port 443 are supported.'), {
+        status: 400,
+        code: 'CUSTOM_ADDON_URL_REJECTED'
+      });
+    }
+    let addresses;
+    try {
+      addresses = await resolveCustomAddonHost(url.hostname);
+    } catch {
+      throw Object.assign(new Error('The BitChord addon hostname could not be resolved.'), {
+        status: 502,
+        code: 'CUSTOM_ADDON_DNS_FAILED'
+      });
+    }
+    if (!Array.isArray(addresses) || !addresses.length
+      || addresses.some(entry => !isPublicCustomAddonAddress(entry?.address))) {
+      throw Object.assign(new Error('The BitChord addon hostname resolves to a private, reserved, or otherwise non-public address.'), {
+        status: 400,
+        code: 'CUSTOM_ADDON_PRIVATE_ADDRESS_REJECTED'
+      });
+    }
+  }
+
   async function fetchCustomAddonResponse(rawUrl, { headers = {}, timeoutMs = 12000 } = {}) {
     if (typeof fetchImpl !== 'function') {
       throw Object.assign(new Error('Custom BitChord addon requests are unavailable on this backend.'), {
@@ -1590,12 +1658,7 @@ export function createBitConnectionRouter({
     }
     let currentUrl = String(rawUrl || '');
     for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
-      if (!isPublicCustomAddonUrl(currentUrl)) {
-        throw Object.assign(new Error('The BitChord addon returned a URL that is not a public HTTPS address.'), {
-          status: 400,
-          code: 'CUSTOM_ADDON_URL_REJECTED'
-        });
-      }
+      await assertCustomAddonPublicUrl(currentUrl);
       const response = await fetchImpl(currentUrl, {
         method: 'GET',
         headers: { Accept: 'application/json', ...headers },
@@ -3561,11 +3624,10 @@ export function createBitConnectionRouter({
           message: 'This addon returned an encrypted or protected rendition. BitConnection only plays unencrypted media URLs.'
         });
       }
-      if (!isPublicCustomAddonUrl(rawUrl)) {
-        return res.status(502).json({
-          error: 'CUSTOM_ADDON_STREAM_URL_INVALID',
-          message: 'The BitChord addon must return an absolute public HTTPS media URL.'
-        });
+      try {
+        await assertCustomAddonPublicUrl(rawUrl);
+      } catch (urlError) {
+        return customAddonFailure(res, urlError, 'The BitChord addon returned an invalid media URL.');
       }
       const format = String(streamPayload?.format || streamPayload?.container || remembered?.format || '').slice(0, 32);
       const codec = String(streamPayload?.codec || '').slice(0, 32);
