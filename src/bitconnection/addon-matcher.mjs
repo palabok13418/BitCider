@@ -146,8 +146,7 @@ export function rankCustomAddonRecommendationTracks(tracks, recommendation) {
     if (durationDifference != null && durationDifference > 30) return null;
     // Match BitChord's conservative exact-runtime exception when the catalogue
     // attributes the recording to a different artist than Apple Music.
-    if (artistKnown && !artistMatch && durationDifference !== 0
-      && !(durationDifference != null && durationDifference <= 2)) return null;
+    if (artistKnown && !artistMatch && durationDifference !== 0) return null;
 
     const actualAlbum = normalizeMusicMatchText(track?.album || track?.albumName || '');
     const score = (exactTitle ? 100 : 65)
