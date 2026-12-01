@@ -102,6 +102,13 @@ For the Deplexo backend, use `npm start`. Deplexo supplies port 3000 through its
 
 ## BitMono source and search diagnostics
 
+## CCustom BitChord addon source
+
+CCustom lets a BitConnection host use an existing BitChord-compatible addon as their party music source. In **BitAccount Center → Party audio source → CCustom**, paste the addon root URL (including any private path prefix) or its manifest URL. BitConnection canonicalizes the link, reads the manifest, and uses the declared settings and quality options. Older addons without a manifest are also accepted after their `/search` route answers.
+
+The party Browser uses the addon's standard `GET /search?q=...` contract. When matching an Apple Music recommendation, it additionally sends the recommendation's title and artist as separate `title` and `artist` query parameters so the addon can rank an exact version. BitConnection resolves the selected id through `GET /stream/{id}`; it also honors a search row's `streamURL` when an addon does not supply a stream endpoint. Direct media URLs are exposed to the host as short-lived, same-origin audio URLs with HTTP Range support, so direct audio addons do not need browser CORS.
+
+CCustom cannot authenticate an addon that sets `bitchordAuth` or returns the `WWW-Authenticate: BitChord` challenge. That flow requires BitChord's official Android hardware attestation and must not be impersonated by a web client. Direct file streams are proxied; HLS/DASH manifests remain direct HTTPS URLs and depend on the browser player and provider CORS for their nested segments.
 ## Muzo Data party source
 
 BitConnection can use **Muzo Data** as an optional party audio source. Each BitAccount identity supplies its own Muzo Data API key in **BitAccount Center → Party audio source → Muzo Data**. The key is encrypted with the configured Deplexo provider-credential encryption key and is never returned to the browser after it is saved. A user can replace or disconnect their own key without affecting other accounts.
