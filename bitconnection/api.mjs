@@ -334,7 +334,8 @@ function cleanCustomSourceManifestUrl(value) {
     // prefixes) or its explicit manifest URL. Persist one canonical manifest
     // URL so older profiles and the existing account field stay compatible.
     url.pathname = url.pathname.replace(/\/+$/g, '');
-    if (!url.pathname.endsWith('/manifest.json')) {
+    const filename = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
+    if (!filename.toLowerCase().endsWith('.json')) {
       url.pathname = (url.pathname || '') + '/manifest.json';
     }
     return url.toString();
@@ -345,8 +346,9 @@ function cleanCustomSourceManifestUrl(value) {
 
 function customAddonRootUrl(manifestUrl) {
   const url = new URL(String(manifestUrl || ''));
-  if (url.pathname.endsWith('/manifest.json')) {
-    url.pathname = url.pathname.slice(0, -'/manifest.json'.length) || '/';
+  const filename = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
+  if (filename.toLowerCase().endsWith('.json')) {
+    url.pathname = url.pathname.slice(0, -filename.length) || '/';
   }
   url.search = '';
   url.hash = '';
@@ -3622,17 +3624,17 @@ export function createBitConnectionRouter({
       const remembered = customAddonTrackRows.get(identity.identityId + ':' + trackId);
       let streamPayload = null;
       let streamFailure = null;
-      if (!manifest || resources.includes('stream') || resources.length === 0) {
-        try {
-          streamPayload = await customAddonJson(customAddonRouteUrl(
-            baseUrl,
-            ['stream', trackId],
-            customAddonQualityParams(manifest)
-          ));
-        } catch (error) {
-          streamFailure = error;
-          if (error?.status !== 404) throw error;
-        }
+      // BitChord asks /stream even when the manifest does not declare it;
+      // a 404 simply falls back to a streamURL returned by /search.
+      try {
+        streamPayload = await customAddonJson(customAddonRouteUrl(
+          baseUrl,
+          ['stream', trackId],
+          customAddonQualityParams(manifest)
+        ));
+      } catch (error) {
+        streamFailure = error;
+        if (error?.status !== 404) throw error;
       }
       let rawUrl = String(streamPayload?.url || streamPayload?.streamURL || streamPayload?.streamUrl || '').trim();
       if (!rawUrl && remembered?.expiresAt > Date.now() && remembered.streamURL) {
