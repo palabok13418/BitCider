@@ -2165,7 +2165,7 @@ test('CCustom accepts a BitChord addon root URL and proxies manifest, search and
   assert.equal(streamPayload.provider, 'CCustom');
   assert.equal(streamPayload.format, 'flac');
   assert.equal(streamPayload.mimeType, 'audio/flac');
-  assert.match(streamPayload.url, /^\\/api\\/bitconnection\\/account\\/playback-settings\\/custom-source\\/audio\\/[A-Za-z0-9_-]{40,60}$/);
+  assert.match(streamPayload.url, /^\/api\/bitconnection\/account\/playback-settings\/custom-source\/audio\/[A-Za-z0-9_-]{40,60}$/);
 
   const audio = await client.request(streamPayload.url, {
     headers: { Cookie: csrf.cookie, Range: 'bytes=0-3' }
