@@ -30,7 +30,7 @@ app_can_access_data() {
     # Validate every persistent file the app may read. Interrupted atomic
     # writes leave *.tmp files behind; they are never read by the app.
     listing="$(mktemp)" || exit 1
-    if ! find "$directory" -type f ! -name "*.tmp" -print > "$listing"; then
+    if ! find "$directory" -type f ! -name "*.tmp" ! -name ".bitcider-volume-owner-1001-v1" -print > "$listing"; then
       rm -f "$listing"
       exit 1
     fi
