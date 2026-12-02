@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 
-APP_UID=1001
-APP_GID=1001
 DATA_DIR="${BITCIDER_DATA_DIR:-/data/bitcider}"
 
 case "$DATA_DIR" in
@@ -18,54 +16,49 @@ if [ -L "$DATA_DIR" ]; then
   exit 1
 fi
 
-mkdir -p "$DATA_DIR"
+echo "[BitCider] Starting as UID $(id -u), GID $(id -g)."
 
-# A mounted Deplexo volume may already be owned by UID 1001 while rejecting
-# chown(2). Test access as the real app user before attempting any migration.
-app_can_access_data() {
-  su-exec "$APP_UID:$APP_GID" sh -c '
-    directory=$1
-    [ -d "$directory" ] && [ -r "$directory" ] && [ -w "$directory" ] && [ -x "$directory" ] || exit 1
-
-    # Validate every persistent file the app may read. Interrupted atomic
-    # writes leave *.tmp files behind; they are never read by the app.
-    listing="$(mktemp)" || exit 1
-    if ! find "$directory" -type f ! -name "*.tmp" ! -name ".bitcider-volume-owner-1001-v1" -print > "$listing"; then
-      rm -f "$listing"
-      exit 1
-    fi
-    while IFS= read -r file; do
-      [ -r "$file" ] || { rm -f "$listing"; exit 1; }
-    done < "$listing"
-    rm -f "$listing"
-
-    probe="$directory/.bitcider-write-probe.$$"
-    (umask 077; : > "$probe") && rm -f "$probe"
-  ' sh "$DATA_DIR"
-}
-
-if ! app_can_access_data; then
-  echo "[BitCider] The app user cannot fully access the persistent volume; attempting ownership repair." >&2
-  CHOWN_LOG="$(mktemp /tmp/bitcider-chown.XXXXXX)"
-  if ! chown -R "$APP_UID:$APP_GID" "$DATA_DIR" 2>"$CHOWN_LOG"; then
-    if [ -s "$CHOWN_LOG" ]; then
-      echo "[BitCider] Volume ownership repair was rejected by the host (first errors):" >&2
-      sed -n '1,3p' "$CHOWN_LOG" >&2
-    else
-      echo "[BitCider] Volume ownership repair failed." >&2
-    fi
+# Deplexo containers run without CAP_SETGID/CAP_CHOWN. Select the application
+# user in the Dockerfile instead of trying to switch identities at runtime.
+# The persistent mount must already be accessible to this image user.
+if [ ! -d "$DATA_DIR" ]; then
+  if ! mkdir -p "$DATA_DIR"; then
+    echo "[BitCider] Cannot create $DATA_DIR as UID $(id -u):$(id -g)." >&2
+    ls -ldn /data "$DATA_DIR" 2>/dev/null >&2 || true
+    exit 1
   fi
-  rm -f "$CHOWN_LOG"
 fi
 
-if ! app_can_access_data; then
-  echo "[BitCider] Persistent volume is not readable and writable by UID $APP_UID: $DATA_DIR" >&2
-  echo "[BitCider] The host must mount this volume with access for UID/GID $APP_UID:$APP_GID; chown is not supported on this mount." >&2
+if [ ! -r "$DATA_DIR" ] || [ ! -w "$DATA_DIR" ] || [ ! -x "$DATA_DIR" ]; then
+  echo "[BitCider] Persistent volume $DATA_DIR is not accessible to UID $(id -u):$(id -g)." >&2
+  ls -ldn /data "$DATA_DIR" 2>/dev/null >&2 || true
   exit 1
 fi
 
-# Tighten directory permissions when the mounted filesystem permits it. Some
-# managed volume drivers expose ACL-based access and do not implement chmod.
-su-exec "$APP_UID:$APP_GID" chmod 700 "$DATA_DIR" 2>/dev/null || true
+# Confirm that existing account/key files can be read before accepting traffic.
+# Interrupted atomic writes leave *.tmp files behind; those are not read.
+LISTING="$(mktemp /tmp/bitcider-files.XXXXXX)"
+trap 'rm -f "$LISTING"' EXIT HUP INT TERM
+if ! find "$DATA_DIR" -type f ! -name "*.tmp" ! -name ".bitcider-volume-owner-1001-v1" -print > "$LISTING"; then
+  echo "[BitCider] Could not inspect persistent files under $DATA_DIR." >&2
+  exit 1
+fi
+while IFS= read -r file; do
+  if [ ! -r "$file" ]; then
+    echo "[BitCider] Existing persistent file is not readable as UID $(id -u):$(id -g): $file" >&2
+    ls -ln "$file" >&2 2>/dev/null || true
+    exit 1
+  fi
+done < "$LISTING"
+rm -f "$LISTING"
+trap - EXIT HUP INT TERM
 
-exec su-exec "$APP_UID:$APP_GID" "$@"
+PROBE="$DATA_DIR/.bitcider-write-probe.$$"
+if ! (umask 077; : > "$PROBE"); then
+  echo "[BitCider] Persistent volume $DATA_DIR is not writable as UID $(id -u):$(id -g)." >&2
+  ls -ldn /data "$DATA_DIR" 2>/dev/null >&2 || true
+  exit 1
+fi
+rm -f "$PROBE"
+
+exec "$@"
